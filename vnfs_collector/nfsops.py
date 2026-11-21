@@ -116,6 +116,37 @@ def nstosec(val_in_ns):
     return float(val_in_ns) / 1000000000
 
 
+def normalize_comm(comm: str) -> str:
+    """Strip trailing -<pid> from io_uring worker names (cardinality explosion)."""
+    if not comm:
+        return comm
+    if comm.startswith("iou-wrk-") or comm.startswith("iou-sqp-"):
+        base, sep, rest = comm.rpartition("-")
+        if sep and rest.isdigit():
+            return base
+    return comm
+
+
+def resolve_export_metrics(names: list | None) -> list | None:
+    """Validate/normalize --export-metrics names; None means all STATKEYS.
+    prometheus format with prefix is also acceptable. For intance:
+    vnfs_READ_BYTES, vnfs_WRITE_COUNT
+    """
+    if not names:
+        return None
+    resolved = []
+    for raw in names:
+        name = raw.strip()
+        if name.startswith("vnfs_"):
+            name = name[len("vnfs_"):]
+        name = name.upper()
+        if name not in STATKEYS:
+            raise ValueError(name)
+        if name not in resolved:
+            resolved.append(name)
+    return resolved
+
+
 def group_stats(data: pd.DataFrame, group_fields: list):
     """
     Group dataframe by provided group fields.
@@ -142,8 +173,9 @@ def group_stats(data: pd.DataFrame, group_fields: list):
         ls    1           0  ...  47fcdb40cfb7  1000    {}
         ls    2           0  ...  47fcdb40cfb7  1000    {}
     """
-    # Define aggregation functions for statistical fields
-    agg_funcs = {col: "sum" for col in STATKEYS.keys()}
+    # Define aggregation functions for statistical fields present in the frame
+    # (may be a subset when --export-metrics is set).
+    agg_funcs = {col: "sum" for col in STATKEYS.keys() if col in data.columns}
     # Define aggregation functions for non-statistical fields
     agg_funcs.update(
         {
@@ -669,7 +701,86 @@ class StatsCollector(MutableEnvsMixin):
         drops_tbl.clear()
         return drops
 
-    def collect_stats(self, interval, squash_pid=False, filter_tags=None, filter_condition=None, anon_fields=None):
+    @staticmethod
+    def _value_to_stat_dict(v):
+        return {
+            "OPEN_COUNT": v.open.count,
+            "OPEN_ERRORS": v.open.errors,
+            "OPEN_DURATION": nstosec(v.open.duration),
+            "CLOSE_COUNT": v.close.count,
+            "CLOSE_ERRORS": v.close.errors,
+            "CLOSE_DURATION": nstosec(v.close.duration),
+            "READ_COUNT": v.read.count,
+            "READ_ERRORS": v.read.errors,
+            "READ_DURATION": nstosec(v.read.duration),
+            "READ_BYTES": v.rbytes,
+            "WRITE_COUNT": v.write.count,
+            "WRITE_ERRORS": v.write.errors,
+            "WRITE_DURATION": nstosec(v.write.duration),
+            "WRITE_BYTES": v.wbytes,
+            "GETATTR_COUNT": v.getattr.count,
+            "GETATTR_ERRORS": v.getattr.errors,
+            "GETATTR_DURATION": nstosec(v.getattr.duration),
+            "SETATTR_COUNT": v.setattr.count,
+            "SETATTR_ERRORS": v.setattr.errors,
+            "SETATTR_DURATION": nstosec(v.setattr.duration),
+            "FLUSH_COUNT": v.flush.count,
+            "FLUSH_ERRORS": v.flush.errors,
+            "FLUSH_DURATION": nstosec(v.flush.duration),
+            "FSYNC_COUNT": v.fsync.count,
+            "FSYNC_ERRORS": v.fsync.errors,
+            "FSYNC_DURATION": nstosec(v.fsync.duration),
+            "LOCK_COUNT": v.lock.count,
+            "LOCK_ERRORS": v.lock.errors,
+            "LOCK_DURATION": nstosec(v.lock.duration),
+            "MMAP_COUNT": v.mmap.count,
+            "MMAP_ERRORS": v.mmap.errors,
+            "MMAP_DURATION": nstosec(v.mmap.duration),
+            "READDIR_COUNT": v.readdir.count,
+            "READDIR_ERRORS": v.readdir.errors,
+            "READDIR_DURATION": nstosec(v.readdir.duration),
+            "CREATE_COUNT": v.create.count,
+            "CREATE_ERRORS": v.create.errors,
+            "CREATE_DURATION": nstosec(v.create.duration),
+            "LINK_COUNT": v.link.count,
+            "LINK_ERRORS": v.link.errors,
+            "LINK_DURATION": nstosec(v.link.duration),
+            "UNLINK_COUNT": v.unlink.count,
+            "UNLINK_ERRORS": v.unlink.errors,
+            "UNLINK_DURATION": nstosec(v.unlink.duration),
+            "SYMLINK_COUNT": v.symlink.count,
+            "SYMLINK_ERRORS": v.symlink.errors,
+            "SYMLINK_DURATION": nstosec(v.symlink.duration),
+            "LOOKUP_COUNT": v.lookup.count,
+            "LOOKUP_ERRORS": v.lookup.errors,
+            "LOOKUP_DURATION": nstosec(v.lookup.duration),
+            "RENAME_COUNT": v.rename.count,
+            "RENAME_ERRORS": v.rename.errors,
+            "RENAME_DURATION": nstosec(v.rename.duration),
+            "ACCESS_COUNT": v.access.count,
+            "ACCESS_ERRORS": v.access.errors,
+            "ACCESS_DURATION": nstosec(v.access.duration),
+            "MKDIR_COUNT": v.mkdir.count,
+            "MKDIR_ERRORS": v.mkdir.errors,
+            "MKDIR_DURATION": nstosec(v.mkdir.duration),
+            "RMDIR_COUNT": v.rmdir.count,
+            "RMDIR_ERRORS": v.rmdir.errors,
+            "RMDIR_DURATION": nstosec(v.rmdir.duration),
+            "LISTXATTR_COUNT": v.listxattr.count,
+            "LISTXATTR_ERRORS": v.listxattr.errors,
+            "LISTXATTR_DURATION": nstosec(v.listxattr.duration),
+        }
+
+    def collect_stats(
+        self,
+        interval,
+        squash_pid=False,
+        filter_tags=None,
+        filter_condition=None,
+        anon_fields=None,
+        normalize_comm_names=False,
+        export_metrics=None,
+    ):
         timestamp = pd.Timestamp.utcnow().astimezone(None).floor("s")
         logger.debug(f"######## collect sample ########")
 
@@ -684,89 +795,55 @@ class StatsCollector(MutableEnvsMixin):
                 drops,
                 max_entries,
             )
-        statistics = []
+
+        # Aggregate raw BPF keys first (tgid, mnt_id, sbdev, comm) so we
+        # do not build one fat Python dict per map entry before grouping.
+        aggregated = {}
         for k, v in drained:
+            comm = k.comm.decode("utf-8", "replace")
+            if normalize_comm_names:
+                comm = normalize_comm(comm)
+            agg_key = (k.tgid, k.mnt_id, k.sbdev, comm)
+            stats = self._value_to_stat_dict(v)
+            prev = aggregated.get(agg_key)
+            if prev is None:
+                aggregated[agg_key] = (k.uid, stats)
+            else:
+                uid, acc = prev
+                for name, val in stats.items():
+                    acc[name] += val
+                aggregated[agg_key] = (uid, acc)
+
+        # Resolve tags once per tgid; mount once per (tgid, mnt_id, sbdev).
+        tgid_tags = {}
+        mount_cache = {}
+        statistics = []
+        keep_metrics = set(export_metrics) if export_metrics is not None else None
+
+        for (tgid, mnt_id, sbdev, comm), (uid, stats) in aggregated.items():
+            if tgid not in tgid_tags:
+                tgid_tags[tgid] = hashabledict(self.pid_env_map.get(tgid, self.envs))
+            mkey = (tgid, mnt_id, sbdev)
+            if mkey not in mount_cache:
+                mount_cache[mkey] = self.mounts_map.get_mountpoint(mnt_id, sbdev, tgid)
+            mount_info = mount_cache[mkey]
             output = {
-                    "TIMEDELTA": interval,
-                    "TIMESTAMP":        timestamp,
-                    "HOSTNAME":         self.hostname,
-                    "PID":              k.tgid, # real pid is the thread-group id
-                    "UID":              k.uid,
-                    "COMM":             k.comm.decode('utf-8', 'replace'),
-                    "OPEN_COUNT":       v.open.count,
-                    "OPEN_ERRORS":      v.open.errors,
-                    "OPEN_DURATION":    nstosec(v.open.duration),
-                    "CLOSE_COUNT":      v.close.count,
-                    "CLOSE_ERRORS":     v.close.errors,
-                    "CLOSE_DURATION":   nstosec(v.close.duration),
-                    "READ_COUNT":       v.read.count,
-                    "READ_ERRORS":      v.read.errors,
-                    "READ_DURATION":    nstosec(v.read.duration),
-                    "READ_BYTES":       v.rbytes,
-                    "WRITE_COUNT":      v.write.count,
-                    "WRITE_ERRORS":     v.write.errors,
-                    "WRITE_DURATION":   nstosec(v.write.duration),
-                    "WRITE_BYTES":      v.wbytes,
-                    "GETATTR_COUNT":    v.getattr.count,
-                    "GETATTR_ERRORS":   v.getattr.errors,
-                    "GETATTR_DURATION": nstosec(v.getattr.duration),
-                    "SETATTR_COUNT":    v.setattr.count,
-                    "SETATTR_ERRORS":   v.setattr.errors,
-                    "SETATTR_DURATION": nstosec(v.setattr.duration),
-                    "FLUSH_COUNT":      v.flush.count,
-                    "FLUSH_ERRORS":     v.flush.errors,
-                    "FLUSH_DURATION":   nstosec(v.flush.duration),
-                    "FSYNC_COUNT":      v.fsync.count,
-                    "FSYNC_ERRORS":     v.fsync.errors,
-                    "FSYNC_DURATION":   nstosec(v.fsync.duration),
-                    "LOCK_COUNT":       v.lock.count,
-                    "LOCK_ERRORS":      v.lock.errors,
-                    "LOCK_DURATION":    nstosec(v.lock.duration),
-                    "MMAP_COUNT":       v.mmap.count,
-                    "MMAP_ERRORS":      v.mmap.errors,
-                    "MMAP_DURATION":    nstosec(v.mmap.duration),
-                    "READDIR_COUNT":    v.readdir.count,
-                    "READDIR_ERRORS":   v.readdir.errors,
-                    "READDIR_DURATION": nstosec(v.readdir.duration),
-                    "CREATE_COUNT":     v.create.count,
-                    "CREATE_ERRORS":    v.create.errors,
-                    "CREATE_DURATION":  nstosec(v.create.duration),
-                    "LINK_COUNT":       v.link.count,
-                    "LINK_ERRORS":      v.link.errors,
-                    "LINK_DURATION":    nstosec(v.link.duration),
-                    "UNLINK_COUNT":     v.unlink.count,
-                    "UNLINK_ERRORS":    v.unlink.errors,
-                    "UNLINK_DURATION":  nstosec(v.unlink.duration),
-                    "SYMLINK_COUNT":    v.symlink.count,
-                    "SYMLINK_ERRORS":   v.symlink.errors,
-                    "SYMLINK_DURATION": nstosec(v.symlink.duration),
-                    "LOOKUP_COUNT":     v.lookup.count,
-                    "LOOKUP_ERRORS":    v.lookup.errors,
-                    "LOOKUP_DURATION":  nstosec(v.lookup.duration),
-                    "RENAME_COUNT":     v.rename.count,
-                    "RENAME_ERRORS":    v.rename.errors,
-                    "RENAME_DURATION":  nstosec(v.rename.duration),
-                    "ACCESS_COUNT":     v.access.count,
-                    "ACCESS_ERRORS":    v.access.errors,
-                    "ACCESS_DURATION":  nstosec(v.access.duration),
-                    "MKDIR_COUNT":     v.mkdir.count,
-                    "MKDIR_ERRORS":    v.mkdir.errors,
-                    "MKDIR_DURATION":  nstosec(v.mkdir.duration),
-                    "RMDIR_COUNT":     v.rmdir.count,
-                    "RMDIR_ERRORS":    v.rmdir.errors,
-                    "RMDIR_DURATION":  nstosec(v.rmdir.duration),
-                    "LISTXATTR_COUNT":  v.listxattr.count,
-                    "LISTXATTR_ERRORS": v.listxattr.errors,
-                    "LISTXATTR_DURATION":nstosec(v.listxattr.duration),
-                    "TAGS":         hashabledict(self.pid_env_map.get(k.tgid, self.envs)),
+                "TIMEDELTA": interval,
+                "TIMESTAMP": timestamp,
+                "HOSTNAME": self.hostname,
+                "PID": tgid,
+                "UID": uid,
+                "COMM": comm,
+                "TAGS": tgid_tags[tgid],
             }
-            mount_info = self.mounts_map.get_mountpoint(k.mnt_id, k.sbdev, k.tgid)
+            for name, val in stats.items():
+                if keep_metrics is None or name in keep_metrics:
+                    output[name] = val
             if mount_info:
                 output["MOUNT"] = mount_info.mountpoint
                 output["REMOTE_PATH"] = mount_info.remote_path
             else:
                 output["MOUNT"] = output["REMOTE_PATH"] = ""
-
             statistics.append(output)
 
         df = pd.DataFrame(statistics)
@@ -780,7 +857,7 @@ class StatsCollector(MutableEnvsMixin):
                 #   ls   {}   /mnt            0            0            0.0            0 ...
                 df = group_stats(df, ["MOUNT", "COMM", "TAGS"])
             else:
-                # Statistics is aggregated by mount pig and tags. Eg if we have 4 ls commands.
+                # Statistics is aggregated by mount pid and tags. Eg if we have 4 ls commands.
                 # 2 with PID=2811828 and 2 with PID=2811867
                 #   COMM TAGS MOUNT      PID  OPEN_COUNT  OPEN_ERRORS  OPEN_DURATION  CLOSE_COUNT ...
                 #   ls   {}        2811828           0            0            0.0            0 ...

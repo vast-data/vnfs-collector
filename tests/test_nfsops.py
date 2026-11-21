@@ -7,6 +7,8 @@ from vnfs_collector.nfsops import (
     group_stats,
     filter_stats,
     anonymize_stats,
+    normalize_comm,
+    resolve_export_metrics,
     MountInfo,
     MountsMap,
     PidEnvMap,
@@ -313,6 +315,21 @@ def test_pid_env_map_vaccum_does_not_purge_mounts():
     assert "162148" not in pid_env_map.pidmap
 
 
+def test_normalize_comm_iou_workers():
+    assert normalize_comm("iou-wrk-12345") == "iou-wrk"
+    assert normalize_comm("iou-sqp-99") == "iou-sqp"
+    assert normalize_comm("python3") == "python3"
+    assert normalize_comm("iou-wrk-foo") == "iou-wrk-foo"
+
+
+def test_resolve_export_metrics():
+    assert resolve_export_metrics(None) is None
+    assert resolve_export_metrics(["READ_BYTES", "vnfs_WRITE_BYTES"]) == [
+        "READ_BYTES",
+        "WRITE_BYTES",
+    ]
+    with pytest.raises(ValueError):
+        resolve_export_metrics(["NOT_A_METRIC"])
 
 
 @patch("vnfs_collector.nfsops.BPF")
