@@ -2,6 +2,7 @@
 # Copyright (c) 2025 Vast Data Ltd.
 
 import argparse
+import logging
 from datetime import datetime, timedelta
 
 import vastdb
@@ -119,6 +120,9 @@ class VdbDriver(DriverBase):
         self.db_schema = args.db_schema
         self.db_table = args.db_table
         self.db_ssl_verify = args.db_ssl_verify
+        if not getattr(self.common_args, "debug", False):
+            # vastdb logs "VAST version" at INFO on every connect, i.e. every insert.
+            logging.getLogger("vastdb").setLevel(logging.WARNING)
         self._refresh_vdb_schema()
         self.logger.info(f"{self} has been initialized.")
 
@@ -131,15 +135,47 @@ class VdbDriver(DriverBase):
 
         # Concatenate all samples into one DataFrame for batch insert
         combined = pd.concat(samples, ignore_index=True)
+        n_rows = len(combined)
+
+        # Align to table schema. Missing non-ENV columns (e.g. --export-metrics
+        # allowlist narrower than the table) are inserted as null.
+        # pd.concat of differently-shaped batch frames introduces float NaN for
+        # absent cols; Arrow int fields need Python None, not NaN.
+        def _as_arrow_cells(values):
+            out = []
+            for v in values:
+                if v is None:
+                    out.append(None)
+                else:
+                    try:
+                        out.append(None if pd.isna(v) else v)
+                    except (TypeError, ValueError):
+                        out.append(v)
+            return out
 
         rows = {}
         tags = combined.TAGS.to_list()
+        missing = []
         for col in self.arrow_schema:
             if col.name.startswith(ENV_VAR_PREFIX):
                 original_name = col.name[len(ENV_VAR_PREFIX):]
                 rows[col.name] = [t.get(original_name, "") for t in tags]
+            elif col.name in combined.columns:
+                series = combined[col.name]
+                if series.isna().any():
+                    rows[col.name] = _as_arrow_cells(series.to_list())
+                else:
+                    rows[col.name] = series.to_list()
             else:
-                rows[col.name] = combined[col.name].to_list()
+                missing.append(col.name)
+                rows[col.name] = [None] * n_rows
+        if missing and not getattr(self, "_warned_missing_cols", False):
+            self.logger.warning(
+                "VDB sample missing schema columns %s; inserting nulls "
+                "(typical with --export-metrics narrower than the table).",
+                ",".join(missing),
+            )
+            self._warned_missing_cols = True
 
         session = vastdb.connect(
             endpoint=self.db_endpoint,

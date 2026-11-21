@@ -106,6 +106,43 @@ async def test_collect_omits_zeros_by_default(data):
 @pytest.mark.asyncio
 @patch("prometheus_client.start_http_server", MagicMock())
 @patch("prometheus_client.REGISTRY.unregister", MagicMock())
+async def test_collect_yields_one_family_per_metric_with_all_rows(data):
+    from vnfs_collector.nfsops import STATKEYS
+
+    driver = PrometheusDriver(common_args=argparse.Namespace(envs=["JOB"]))
+    await driver.setup(["--omit-zero-samples", "false"])
+    await driver.store_samples([data])
+    rows = driver.latest_sample
+
+    families = list(driver.collect())
+    assert [f.name for f in families] == ["vnfs_" + s for s in STATKEYS]
+    for fam in families:
+        stat = fam.name[len("vnfs_"):]
+        assert len(fam.samples) == len(rows)
+        assert [s.value for s in fam.samples] == list(rows[stat])
+        for s in fam.samples:
+            assert set(s.labels) == {"HOSTNAME", "UID", "COMM", "MOUNT", "REMOTE_PATH", "JOB"}
+
+
+@pytest.mark.asyncio
+@patch("prometheus_client.start_http_server", MagicMock())
+@patch("prometheus_client.REGISTRY.unregister", MagicMock())
+async def test_exposition_has_one_type_line_per_metric(data):
+    import prometheus_client as prom
+
+    driver = PrometheusDriver(common_args=argparse.Namespace(envs=["JOB"]))
+    await driver.setup(["--omit-zero-samples", "false"])
+    await driver.store_samples([data])
+    registry = prom.CollectorRegistry()
+    registry.register(driver)
+    text = prom.generate_latest(registry).decode()
+    type_lines = [line for line in text.splitlines() if line.startswith("# TYPE")]
+    assert len(type_lines) == len(set(type_lines))
+
+
+@pytest.mark.asyncio
+@patch("prometheus_client.start_http_server", MagicMock())
+@patch("prometheus_client.REGISTRY.unregister", MagicMock())
 async def test_store_empty_batch():
     driver = PrometheusDriver(common_args=argparse.Namespace(envs=[]))
     await driver.setup()

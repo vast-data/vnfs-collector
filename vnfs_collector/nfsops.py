@@ -11,6 +11,7 @@
 
 import os
 import re
+import sys
 import argparse
 import time
 
@@ -279,8 +280,9 @@ class MountsMap:
     """NFS mount cache keyed by mount namespace (not per pid).
 
     One mountinfo table is shared by all tasks in the same mnt ns. Dead pids fall
-    back to the collector's own ns without re-reading /proc/self/mountinfo on
-    every miss (the previous per-entry self refresh dominated CPU on busy nodes).
+    back to the collector's own ns. Each ns table is re-read at most once per
+    collection pass (begin_pass), and unresolvable (mnt_id, sbdev) pairs are
+    remembered for the rest of the pass.
     """
 
     def __init__(self, mnt_id_segmentation=True):
@@ -290,7 +292,14 @@ class MountsMap:
         self.pid_to_ns = {}
         self._self_ns = None
         self.mnt_id_segmentation = mnt_id_segmentation
+        self._refreshed_ns = set()
+        self._unresolved = set()
         self.refresh_map_mountinfo("self")
+
+    def begin_pass(self):
+        """Start a collection pass: allow one more re-read per ns, forget misses."""
+        self._refreshed_ns = set()
+        self._unresolved = set()
 
     @property
     def pid_maps(self):
@@ -311,25 +320,42 @@ class MountsMap:
     def _pid_key(pid):
         return str(pid)
 
+    @staticmethod
+    def _read_ns(pid):
+        """Read the current mount-ns link of pid (uncached), or None if gone."""
+        try:
+            return sys.intern(os.readlink(f"/proc/{pid}/ns/mnt"))
+        except OSError:
+            return None
+
     def _ns_key_for_pid(self, pid):
         """Return mount-ns identity for pid, or None if the process is gone."""
         key = self._pid_key(pid)
         if key == "self":
             if self._self_ns is None:
-                try:
-                    self._self_ns = os.readlink("/proc/self/ns/mnt")
-                except OSError:
-                    self._self_ns = "self"
+                self._self_ns = self._read_ns("self") or "self"
             return self._self_ns
         cached = self.pid_to_ns.get(key)
         if cached is not None:
             return cached
-        try:
-            ns = os.readlink(f"/proc/{key}/ns/mnt")
-        except OSError:
+        ns = self._read_ns(key)
+        if ns is None:
             return None
         self.pid_to_ns[key] = ns
         return ns
+
+    def note_pid(self, pid):
+        """Remember a live pid's mount ns so its mounts resolve after it exits.
+
+        Reads mountinfo only the first time a namespace is seen.
+        """
+        key = self._pid_key(pid)
+        ns = self._read_ns(key)
+        if ns is None:
+            return
+        self.pid_to_ns[key] = ns
+        if ns not in self.ns_maps:
+            self.refresh_map_mountinfo(key)
 
     def purge_stale_pids(self):
         """Drop pid→ns links for exited processes; drop ns tables with no users."""
@@ -350,13 +376,20 @@ class MountsMap:
         )
 
     def refresh_map_mountinfo(self, pid="self"):
+        """Re-read pid's mountinfo into its ns table. Returns the ns key, or None."""
         by_mnt_id = {}
         by_devt = {}
+        key = self._pid_key(pid)
+        # Read the ns link fresh, not from pid_to_ns: a reused pid may live in
+        # another ns, and its table must not overwrite the old ns entry.
+        ns = self._ns_key_for_pid("self") if key == "self" else self._read_ns(key)
+        if ns is None:
+            return None
         try:
-            mounts = open(self.get_mountinfo(pid)).readlines()
+            mounts = open(self.get_mountinfo(key)).readlines()
         except OSError:
             logger.debug("MountsMap: pid %s mountinfo unavailable", pid)
-            return
+            return None
 
         for mount in mounts:
             parts = mount.split()
@@ -371,16 +404,15 @@ class MountsMap:
             by_mnt_id[mnt_id] = mi
             by_devt[devt] = mi
 
-        ns = self._ns_key_for_pid(pid)
-        if ns is None:
-            return
+        # Link the pid before publishing the table so a concurrent
+        # purge_stale_pids sees the ns as live.
+        if key != "self":
+            self.pid_to_ns[key] = ns
         self.ns_maps[ns] = {
             "by_mnt_id": by_mnt_id,
             "by_devt": by_devt,
         }
-        key = self._pid_key(pid)
-        if key != "self":
-            self.pid_to_ns[key] = ns
+        return ns
 
     def devt_to_str(self, st_dev):
         MINORBITS = 20
@@ -423,23 +455,30 @@ class MountsMap:
             res = self._lookup(ns, mnt_id, dev, pid)
             if res is not None:
                 return res
-            # Attempt refresh once for this ns. refresh_map_mountinfo no-ops if
-            # /proc/<pid>/mountinfo is gone (typical for exited tasks).
-            self.refresh_map_mountinfo(pid)
-            ns = self._ns_key_for_pid(pid) or ns
-            res = self._lookup(ns, mnt_id, dev, pid)
-            if res is not None:
-                return res
+            if ns not in self._refreshed_ns:
+                # No-op (None) if /proc/<pid> is gone (typical for exited tasks).
+                fresh_ns = self.refresh_map_mountinfo(pid)
+                if fresh_ns is not None:
+                    self._refreshed_ns.add(fresh_ns)
+                    res = self._lookup(fresh_ns, mnt_id, dev, pid)
+                    if res is not None:
+                        return res
 
-        # Dead / unknown pid: use collector mount ns without forced re-read first.
+        # Dead / unknown pid: fall back to the collector's mount ns.
+        unresolved_key = (mnt_id, dev)
+        if unresolved_key in self._unresolved:
+            return None
         self_ns = self._ns_key_for_pid("self")
         res = self._lookup(self_ns, mnt_id, dev, pid)
         if res is not None:
             return res
-        self.refresh_map_mountinfo("self")
-        res = self._lookup(self_ns, mnt_id, dev, pid)
-        if res is not None:
-            return res
+        if self_ns not in self._refreshed_ns:
+            self._refreshed_ns.add(self_ns)
+            self.refresh_map_mountinfo("self")
+            res = self._lookup(self_ns, mnt_id, dev, pid)
+            if res is not None:
+                return res
+        self._unresolved.add(unresolved_key)
         logger.warning(
             "No mountpoint found for pid:{} mnt_id:{} devt:{}".format(
                 pid, mnt_id or 0, dev
@@ -472,6 +511,7 @@ class PidEnvMap:
 
     def insert(self, pid, envs):
         self.pidmap[str(pid)] = envs
+        self.mounts_map.note_pid(pid)
         logger.debug("PidEnvMap: insert pid[%d]" % pid)
         logger.debug(self.pidmap)
 
@@ -796,73 +836,84 @@ class StatsCollector(MutableEnvsMixin):
                 max_entries,
             )
 
-        # Aggregate raw BPF keys first (tgid, mnt_id, sbdev, comm) so we
-        # do not build one fat Python dict per map entry before grouping.
-        aggregated = {}
+        if squash_pid:
+            # aggregation by command, tags and mount.
+            # Pid will be squashed eg, if we have the same command but different pids
+            #   COMM TAGS MOUNT  OPEN_COUNT  OPEN_ERRORS  OPEN_DURATION  CLOSE_COUNT ...
+            #   ls   {}   /mnt            0            0            0.0            0 ...
+            group_fields = ["MOUNT", "COMM", "TAGS"]
+        else:
+            # Statistics is aggregated by mount pid and tags. Eg if we have 4 ls commands.
+            # 2 with PID=2811828 and 2 with PID=2811867
+            #   COMM TAGS MOUNT      PID  OPEN_COUNT  OPEN_ERRORS  OPEN_DURATION  CLOSE_COUNT ...
+            #   ls   {}        2811828           0            0            0.0            0 ...
+            #   ls   {}        2811867           0            0            0.0            0 ...
+            group_fields = ["MOUNT", "PID", "TAGS"]
+
+        # Sum map entries straight into one row per final group key so memory
+        # scales with output rows, not map entries. Non-key columns keep the
+        # last-seen value, as group_stats does.
+        self.mounts_map.begin_pass()
+        keep_metrics = set(export_metrics) if export_metrics is not None else None
+        rows = {}
+        tgid_tags = {}
+        mount_cache = {}
         for k, v in drained:
+            tgid = k.tgid
             comm = k.comm.decode("utf-8", "replace")
             if normalize_comm_names:
                 comm = normalize_comm(comm)
-            agg_key = (k.tgid, k.mnt_id, k.sbdev, comm)
-            stats = self._value_to_stat_dict(v)
-            prev = aggregated.get(agg_key)
-            if prev is None:
-                aggregated[agg_key] = (k.uid, stats)
+            tags = tgid_tags.get(tgid)
+            if tags is None:
+                tags = tgid_tags[tgid] = hashabledict(self.pid_env_map.get(tgid, self.envs))
+            mkey = (tgid, k.mnt_id, k.sbdev)
+            if mkey in mount_cache:
+                mount_info = mount_cache[mkey]
             else:
-                uid, acc = prev
-                for name, val in stats.items():
-                    acc[name] += val
-                aggregated[agg_key] = (uid, acc)
+                mount_info = mount_cache[mkey] = self.mounts_map.get_mountpoint(
+                    k.mnt_id, k.sbdev, tgid
+                )
+            if mount_info:
+                mount, remote_path = mount_info.mountpoint, mount_info.remote_path
+            else:
+                mount = remote_path = ""
 
-        # Resolve tags once per tgid; mount once per (tgid, mnt_id, sbdev).
-        tgid_tags = {}
-        mount_cache = {}
-        statistics = []
-        keep_metrics = set(export_metrics) if export_metrics is not None else None
-
-        for (tgid, mnt_id, sbdev, comm), (uid, stats) in aggregated.items():
-            if tgid not in tgid_tags:
-                tgid_tags[tgid] = hashabledict(self.pid_env_map.get(tgid, self.envs))
-            mkey = (tgid, mnt_id, sbdev)
-            if mkey not in mount_cache:
-                mount_cache[mkey] = self.mounts_map.get_mountpoint(mnt_id, sbdev, tgid)
-            mount_info = mount_cache[mkey]
-            output = {
-                "TIMEDELTA": interval,
-                "TIMESTAMP": timestamp,
-                "HOSTNAME": self.hostname,
-                "PID": tgid,
-                "UID": uid,
-                "COMM": comm,
-                "TAGS": tgid_tags[tgid],
-            }
+            row_key = (mount, comm if squash_pid else tgid, tags)
+            stats = self._value_to_stat_dict(v)
+            row = rows.get(row_key)
+            if row is None:
+                if keep_metrics is not None:
+                    stats = {n: val for n, val in stats.items() if n in keep_metrics}
+                stats.update(
+                    TIMEDELTA=interval,
+                    TIMESTAMP=timestamp,
+                    HOSTNAME=self.hostname,
+                    PID=tgid,
+                    UID=k.uid,
+                    COMM=comm,
+                    TAGS=tags,
+                    MOUNT=mount,
+                    REMOTE_PATH=remote_path,
+                )
+                rows[row_key] = stats
+                continue
             for name, val in stats.items():
                 if keep_metrics is None or name in keep_metrics:
-                    output[name] = val
-            if mount_info:
-                output["MOUNT"] = mount_info.mountpoint
-                output["REMOTE_PATH"] = mount_info.remote_path
-            else:
-                output["MOUNT"] = output["REMOTE_PATH"] = ""
-            statistics.append(output)
+                    row[name] += val
+            row["PID"] = tgid
+            row["UID"] = k.uid
+            row["COMM"] = comm
+            row["REMOTE_PATH"] = remote_path
+        del drained, tgid_tags, mount_cache
 
-        df = pd.DataFrame(statistics)
+        df = pd.DataFrame(list(rows.values()))
+        del rows
         if not df.empty:
             if filter_condition:
                 df = filter_stats(data=df, filter_tags=filter_tags, filter_condition=filter_condition)
-            if squash_pid:
-                # aggregation by command, tags and mount.
-                # Pid will be squashed eg, if we have the same command but different pids
-                #   COMM TAGS MOUNT  OPEN_COUNT  OPEN_ERRORS  OPEN_DURATION  CLOSE_COUNT ...
-                #   ls   {}   /mnt            0            0            0.0            0 ...
-                df = group_stats(df, ["MOUNT", "COMM", "TAGS"])
-            else:
-                # Statistics is aggregated by mount pid and tags. Eg if we have 4 ls commands.
-                # 2 with PID=2811828 and 2 with PID=2811867
-                #   COMM TAGS MOUNT      PID  OPEN_COUNT  OPEN_ERRORS  OPEN_DURATION  CLOSE_COUNT ...
-                #   ls   {}        2811828           0            0            0.0            0 ...
-                #   ls   {}        2811867           0            0            0.0            0 ...
-                df = group_stats(df, ["MOUNT", "PID", "TAGS"])
+            # Rows are already unique per key; this keeps the historical
+            # column order and sorting.
+            df = group_stats(df, group_fields)
             if anon_fields:
                 df = anonymize_stats(df, anon_fields)
         return df
