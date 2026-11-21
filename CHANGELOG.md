@@ -1,5 +1,20 @@
 # CHANGELOG
 
+## Version 1.9
+* cut busy-node CPU/memory: BPF counts key is tgid-only; MountsMap is
+  keyed by mount namespace and no longer re-reads `/proc/self/mountinfo` on every
+  dead-pid miss; PidEnvMap no longer refreshes mountinfo on every tagged exec;
+  collect_stats aggregates before building DataFrame rows
+* added `--normalize-comm` (default false): when enabled, collapses
+  `iou-wrk-<pid>` / `iou-sqp-<pid>` COMMs for all sinks (reduces series/row
+  cardinality; especially useful for Prometheus labels)
+* added `--omit-zero-samples` (default true) on the Prometheus and OTEL
+  drivers: zero-value samples are omitted
+* added `--export-metrics`: optional STATKEYS allowlist so only selected
+  metrics are exported (unset = all metrics, upgrade-compatible)
+* Prometheus sink builds one gauge family per metric instead of one family
+  per sample
+
 ## Version 1.8
 * raised default BPF `counts` map size to 65536 and added `--counts-map-size`
   so busy nodes can avoid ENOSPC.

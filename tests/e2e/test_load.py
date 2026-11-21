@@ -19,6 +19,9 @@ Optional env knobs (defaults match a busy-node-ish profile)::
   VNFS_LOAD_SCRAPE_INTERVAL=15   # fake Prometheus scrape period (GET /metrics)
   VNFS_LOAD_PROM_PORT=19000      # prometheus exporter port
   VNFS_LOAD_TAG=baseline         # results filename stem (baseline / after-fix)
+  VNFS_LOAD_NORMALIZE_COMM=0     # --normalize-comm (opt-in)
+  VNFS_LOAD_OMIT_ZERO_SAMPLES=1  # --omit-zero-samples (default on; set 0 for old zeros)
+  VNFS_LOAD_EXPORT_METRICS=      # --export-metrics allowlist (comma-separated)
 
 Requires ``pahole`` (package ``dwarves``) so mount-id segmentation stays enabled —
 without it BPF silently falls back to sbdev-only and the CPU hot path is wrong.
@@ -60,6 +63,13 @@ def _env_float(name: str, default: float) -> float:
     if raw is None or raw == "":
         return default
     return float(raw)
+
+
+def _env_bool(name: str, default: bool = False) -> bool:
+    raw = os.environ.get(name)
+    if raw is None or raw == "":
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on")
 
 
 def _log(msg: str) -> None:
@@ -493,6 +503,9 @@ def test_collector_load_baseline_rss_cpu(multi_mount_nfs, tmp_path):
     scrape_interval = _env_float("VNFS_LOAD_SCRAPE_INTERVAL", 15.0)
     prom_port = _free_port(_env_int("VNFS_LOAD_PROM_PORT", 19000))
     tag = os.environ.get("VNFS_LOAD_TAG", "baseline").strip() or "baseline"
+    normalize_comm = _env_bool("VNFS_LOAD_NORMALIZE_COMM", False)
+    omit_zero = _env_bool("VNFS_LOAD_OMIT_ZERO_SAMPLES", True)
+    export_metrics = os.environ.get("VNFS_LOAD_EXPORT_METRICS", "").strip()
 
     samples_path = tmp_path / "samples.jsonl"
     log_path = tmp_path / "collector.log"
@@ -501,6 +514,7 @@ def test_collector_load_baseline_rss_cpu(multi_mount_nfs, tmp_path):
     mounts = multi_mount_nfs["binds"]
     # Same dual-sink shape as the customer report: file + prometheus,
     # interval 10, sink_batch 6, squash-pid, two env tags, mnt_id on.
+    # Export flags via VNFS_LOAD_* (omit-zero defaults on; normalize/export opt-in).
     cmd = _collector_cmd(
         "-d",
         "file",
@@ -524,9 +538,15 @@ def test_collector_load_baseline_rss_cpu(multi_mount_nfs, tmp_path):
         "true",
         "--mnt-id-segmentation",
         "true",
+        "--normalize-comm",
+        "true" if normalize_comm else "false",
+        "--omit-zero-samples",
+        "true" if omit_zero else "false",
         "-e",
         "VNFS_LOAD_TAG,CI_JOB",
     )
+    if export_metrics:
+        cmd.extend(["--export-metrics", export_metrics])
     env = {
         **os.environ,
         "PYTHONUNBUFFERED": "1",
@@ -751,6 +771,9 @@ def test_collector_load_baseline_rss_cpu(multi_mount_nfs, tmp_path):
             "prom_port": prom_port,
             "drivers": ["file", "prometheus"],
             "env_tags": ["VNFS_LOAD_TAG", "CI_JOB"],
+            "normalize_comm": normalize_comm,
+            "omit_zero_samples": omit_zero,
+            "export_metrics": export_metrics or None,
         },
         "load": {
             "bursts": load_bursts,

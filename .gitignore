@@ -94,5 +94,5 @@ venv.bak/
 .vscode/
 /.lh/.lhignore
 
-# Load-test stamped snapshots (keep only *_latest.json in git)
-tests/e2e/results/*_[0-9]*.json
+# Load-test result dumps (machine-local; do not commit)
+tests/e2e/results/*.json
