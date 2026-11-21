@@ -40,7 +40,6 @@ BPF_HASH(starts, u32, struct start_t);
 
 // the key for the output summary
 struct info_t {
-	u32 pid;
 	u32 tgid;
 	u32 uid;
 	char comm[TASK_COMM_LEN];
@@ -230,7 +229,6 @@ static struct stats_t *get_stats(u64 *start_time, u64 *byte_count)
 		*byte_count = startp->count;
 
 	struct info_t info = {
-		.pid = pid,
 		.tgid = bpf_get_current_pid_tgid() >> 32,
 		.uid = bpf_get_current_uid_gid(),
 		.mnt_id = startp->mnt_id,
