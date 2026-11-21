@@ -11,6 +11,7 @@ from opentelemetry.sdk.resources import Resource
 
 from vnfs_collector.drivers.base import DriverBase
 from vnfs_collector.nfsops import STATKEYS
+from vnfs_collector.utils import maybe_bool_parse
 
 
 class OtelDriver(DriverBase):
@@ -27,6 +28,10 @@ class OtelDriver(DriverBase):
         "--otel-insecure", action="store_true", default=True,
         help="Use insecure connection to the collector."
     )
+    parser.add_argument(
+        "--omit-zero-samples", type=maybe_bool_parse, default=True,
+        help="Omit zero-valued OTEL samples."
+    )
 
     def __str__(self):
         return (
@@ -40,6 +45,7 @@ class OtelDriver(DriverBase):
         self.otel_collector_host = args.otel_collector_host
         self.otel_collector_port = args.otel_collector_port
         self.otel_insecure = args.otel_insecure
+        self.omit_zero_samples = args.omit_zero_samples
 
         endpoint = f"{self.otel_collector_host}:{self.otel_collector_port}"
         export_interval_millis = self.common_args.interval * self.common_args.sink_batch_size * 1000
@@ -91,4 +97,9 @@ class OtelDriver(DriverBase):
                             attributes[env.lower()] = ""
 
                 for stat_key, gauge in self.gauges.items():
-                    gauge.set(entry[stat_key], attributes)
+                    if stat_key not in entry:
+                        continue
+                    value = entry[stat_key]
+                    if self.omit_zero_samples and value == 0:
+                        continue
+                    gauge.set(value, attributes)

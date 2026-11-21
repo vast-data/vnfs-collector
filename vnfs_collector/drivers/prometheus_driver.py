@@ -17,6 +17,7 @@ from prometheus_client.core import GaugeMetricFamily
 
 from vnfs_collector.drivers.base import DriverBase
 from vnfs_collector.nfsops import STATKEYS, group_stats
+from vnfs_collector.utils import maybe_bool_parse
 
 
 class PrometheusDriver(DriverBase, Collector):
@@ -28,6 +29,10 @@ class PrometheusDriver(DriverBase, Collector):
     parser.add_argument(
         "--prom-exporter-port", default=9000, type=int,
         help="Prometheus exporter port."
+    )
+    parser.add_argument(
+        "--omit-zero-samples", type=maybe_bool_parse, default=True,
+        help="Omit zero-valued Prometheus samples."
     )
 
     def __str__(self):
@@ -42,6 +47,7 @@ class PrometheusDriver(DriverBase, Collector):
         self.lock = Lock()
         self.prom_exporter_host = args.prom_exporter_host
         self.prom_exporter_port = args.prom_exporter_port
+        self.omit_zero_samples = args.omit_zero_samples
         self.latest_sample = None
 
         prom.REGISTRY.unregister(prom.PROCESS_COLLECTOR)
@@ -70,11 +76,6 @@ class PrometheusDriver(DriverBase, Collector):
             # Aggregate by MOUNT, COMM, TAGS (sum stats, group by labels)
             self.latest_sample = group_stats(combined, ["MOUNT", "COMM", "TAGS"])
 
-    def _create_gauge(self, name, help_text, labels, value):
-        gauge = GaugeMetricFamily(name, help_text, labels=labels.keys())
-        gauge.add_metric(labels.values(), value)
-        return gauge
-
     def collect(self):
         with self.lock:
             if self.latest_sample is None:
@@ -82,6 +83,10 @@ class PrometheusDriver(DriverBase, Collector):
             data = self.latest_sample
 
         self.logger.debug(f"Found last sample")
+        metric_names = [s for s in STATKEYS.keys() if s in data.columns]
+        families = {}
+        label_names = None
+
         for _, entry in data.iterrows():
             labels_kwargs = {
                 "HOSTNAME": entry.HOSTNAME,
@@ -94,7 +99,24 @@ class PrometheusDriver(DriverBase, Collector):
                 for env in self.common_args.envs:
                     try:
                         labels_kwargs.update({env: entry.TAGS[env]})
-                    except:
+                    except Exception:
                         labels_kwargs.update({env: ""})
-            for s in STATKEYS.keys():
-                yield self._create_gauge("vnfs_" + s, "vnfs_" + STATKEYS[s], labels_kwargs, entry[s])
+            if label_names is None:
+                label_names = list(labels_kwargs.keys())
+            label_values = [str(labels_kwargs[k]) for k in label_names]
+            for s in metric_names:
+                value = entry[s]
+                if self.omit_zero_samples and value == 0:
+                    continue
+                fam = families.get(s)
+                if fam is None:
+                    fam = GaugeMetricFamily(
+                        "vnfs_" + s, "vnfs_" + STATKEYS[s], labels=label_names
+                    )
+                    families[s] = fam
+                fam.add_metric(label_values, value)
+
+        for s in metric_names:
+            fam = families.get(s)
+            if fam is not None:
+                yield fam
