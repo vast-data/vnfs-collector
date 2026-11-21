@@ -18,6 +18,11 @@ from tests.conftest import ROOT
 import pandas.testing as pdt
 
 
+def _ns_by_pid(self, pid):
+    """Deterministic ns key per pid for unit tests (avoids real /proc ns)."""
+    return f"ns:{self._pid_key(pid)}"
+
+
 def test_group_stats_by_comm(data):
     # pid is squashed. TAGS not included in grouping for testing purposes
     grouped_by_comm = group_stats(data, ["MOUNT", "COMM"])
@@ -116,6 +121,7 @@ def test_remote_path(addr, remote_path):
     assert mount_info.remote_path == remote_path
 
 
+@patch.object(MountsMap, "_ns_key_for_pid", _ns_by_pid)
 @patch.object(MountsMap, "get_mountinfo", MagicMock(return_value=f"{ROOT}/data/mounts_self"))
 def test_refresh_map_mountinfo():
     mounts_map = MountsMap()
@@ -134,6 +140,7 @@ def test_refresh_map_mountinfo():
     assert by_devt["0:69"].device == "172.17.0.2:/"
 
 
+@patch.object(MountsMap, "_ns_key_for_pid", _ns_by_pid)
 @patch.object(MountsMap, "get_mountinfo", MagicMock(return_value=f"{ROOT}/data/mounts_self"))
 def test_get_mountpoint_ignores_mnt_id_when_segmentation_disabled():
     mounts_map = MountsMap(mnt_id_segmentation=False)
@@ -142,6 +149,7 @@ def test_get_mountpoint_ignores_mnt_id_when_segmentation_disabled():
     assert mount_info.mountpoint == "/mnt/test"
 
 
+@patch.object(MountsMap, "_ns_key_for_pid", _ns_by_pid)
 @patch.object(MountsMap, "get_mountinfo", MagicMock(return_value=f"{ROOT}/data/mounts_self"))
 def test_get_mountpoint_sbdev_fallback():
     mounts_map = MountsMap()
@@ -164,6 +172,7 @@ def _mountinfo_side_effect(pid):
     raise NotImplementedError()
 
 
+@patch.object(MountsMap, "_ns_key_for_pid", _ns_by_pid)
 @patch.object(MountsMap, "get_mountinfo", side_effect=_mountinfo_side_effect)
 def test_get_mount_info_from_different_mountinfo_files(*_):
     mounts_map = MountsMap()
@@ -184,7 +193,7 @@ def test_get_mount_info_from_different_mountinfo_files(*_):
     assert set(mounts_map.pid_maps["162148"]["by_mnt_id"]) == {'3518'}
     assert "162149" not in mounts_map.pid_maps
 
-    # Same mnt_id/devt, different mount namespace -> separate per-pid maps
+    # Same mnt_id/devt, different mount namespace -> separate ns tables
     mount_info = mounts_map.get_mountpoint(3518, 420, "162149")
     assert mount_info.remote_path == "/remote"
     assert mount_info.mountpoint == "/mnt/mydir2"
@@ -192,6 +201,7 @@ def test_get_mount_info_from_different_mountinfo_files(*_):
     assert mounts_map.pid_maps["162149"]["by_mnt_id"]["3518"].mountpoint == "/mnt/mydir2"
 
 
+@patch.object(MountsMap, "_ns_key_for_pid", _ns_by_pid)
 @patch.object(MountsMap, "get_mountinfo", side_effect=_mountinfo_side_effect)
 def test_mounts_map_purge_stale_pids(*_):
     from pathlib import Path
@@ -199,6 +209,7 @@ def test_mounts_map_purge_stale_pids(*_):
     mounts_map = MountsMap()
     mounts_map.get_mountpoint(3518, 420, "162148")
     assert "162148" in mounts_map.pid_maps
+    assert "ns:162148" in mounts_map.ns_maps
 
     real_exists = Path.exists
 
@@ -210,15 +221,48 @@ def test_mounts_map_purge_stale_pids(*_):
     with patch.object(Path, "exists", exists):
         mounts_map.purge_stale_pids()
 
+    assert "162148" not in mounts_map.pid_to_ns
     assert "162148" not in mounts_map.pid_maps
+    assert "ns:162148" not in mounts_map.ns_maps
     assert "self" in mounts_map.pid_maps
+
+
+@patch.object(MountsMap, "_ns_key_for_pid", _ns_by_pid)
+@patch.object(MountsMap, "get_mountinfo", MagicMock(return_value=f"{ROOT}/data/mounts_self"))
+def test_get_mountpoint_dead_pid_uses_cached_self_without_reread():
+    mounts_map = MountsMap()
+    # Prime self cache
+    assert mounts_map.get_mountpoint(2585, 321, "self") is not None
+    refreshes = {"n": 0}
+    real_refresh = mounts_map.refresh_map_mountinfo
+
+    def counted(pid="self"):
+        refreshes["n"] += 1
+        return real_refresh(pid)
+
+    mounts_map.refresh_map_mountinfo = counted
+
+    def ns_dead_or_self(self, pid):
+        if str(pid) == "self":
+            return "ns:self"
+        return None  # dead / unknown
+
+    with patch.object(MountsMap, "_ns_key_for_pid", ns_dead_or_self):
+        for _ in range(100):
+            mi = mounts_map.get_mountpoint(2585, 321, "999999")
+            assert mi is not None
+            assert mi.mountpoint == "/mnt/test"
+
+    # Must not re-read self mountinfo on every dead-pid miss
+    assert refreshes["n"] == 0
 
 
 def test_maintenance_scheduler_purges_mounts_without_env_tracer():
     from pathlib import Path
 
     mounts_map = MountsMap()
-    mounts_map.pid_maps["162148"] = {"by_mnt_id": {}, "by_devt": {}}
+    mounts_map.ns_maps["ns:162148"] = {"by_mnt_id": {}, "by_devt": {}}
+    mounts_map.pid_to_ns["162148"] = "ns:162148"
     pid_env_map = PidEnvMap(mounts_map=mounts_map, vaccum_interval=60)
     scheduler = MaintenanceScheduler(
         mounts_map=mounts_map,
@@ -236,18 +280,28 @@ def test_maintenance_scheduler_purges_mounts_without_env_tracer():
 
     with patch.object(Path, "exists", exists):
         scheduler._purge_mounts_if_needed()
-        assert "162148" in mounts_map.pid_maps
+        assert "162148" in mounts_map.pid_to_ns
 
         scheduler._mounts_start = datetime.datetime.now() - datetime.timedelta(seconds=61)
         scheduler._purge_mounts_if_needed()
 
-    assert "162148" not in mounts_map.pid_maps
-    assert "self" in mounts_map.pid_maps
+    assert "162148" not in mounts_map.pid_to_ns
+    assert "ns:162148" not in mounts_map.ns_maps
+
+
+def test_pid_env_map_insert_does_not_refresh_mounts():
+    mounts_map = MountsMap()
+    pid_env_map = PidEnvMap(mounts_map=mounts_map, vaccum_interval=60)
+    with patch.object(mounts_map, "refresh_map_mountinfo") as refresh:
+        pid_env_map.insert(42, {"JOB": "1"})
+        refresh.assert_not_called()
+    assert pid_env_map.pidmap["42"] == {"JOB": "1"}
 
 
 def test_pid_env_map_vaccum_does_not_purge_mounts():
     mounts_map = MountsMap()
-    mounts_map.pid_maps["162148"] = {"by_mnt_id": {}, "by_devt": {}}
+    mounts_map.ns_maps["ns:162148"] = {"by_mnt_id": {}, "by_devt": {}}
+    mounts_map.pid_to_ns["162148"] = "ns:162148"
     pid_env_map = PidEnvMap(mounts_map=mounts_map, vaccum_interval=60)
     pid_env_map.pidmap["162148"] = {"JOBID": "1"}
 
@@ -257,6 +311,8 @@ def test_pid_env_map_vaccum_does_not_purge_mounts():
             pid_env_map.vaccum()
         purge.assert_not_called()
     assert "162148" not in pid_env_map.pidmap
+
+
 
 
 @patch("vnfs_collector.nfsops.BPF")

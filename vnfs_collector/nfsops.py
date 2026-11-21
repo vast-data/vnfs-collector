@@ -244,11 +244,33 @@ class MutableEnvsMixin:
 
 
 class MountsMap:
+    """NFS mount cache keyed by mount namespace (not per pid).
+
+    One mountinfo table is shared by all tasks in the same mnt ns. Dead pids fall
+    back to the collector's own ns without re-reading /proc/self/mountinfo on
+    every miss (the previous per-entry self refresh dominated CPU on busy nodes).
+    """
+
     def __init__(self, mnt_id_segmentation=True):
-        # pid (str) -> {"by_mnt_id": {mnt_id: MountInfo}, "by_devt": {devt: MountInfo}}
-        self.pid_maps = {}
+        # ns_key -> {"by_mnt_id": {mnt_id: MountInfo}, "by_devt": {devt: MountInfo}}
+        self.ns_maps = {}
+        # pid (str) -> ns_key
+        self.pid_to_ns = {}
+        self._self_ns = None
         self.mnt_id_segmentation = mnt_id_segmentation
         self.refresh_map_mountinfo("self")
+
+    @property
+    def pid_maps(self):
+        """Test/compat view: pid -> mount maps (via pid_to_ns). Includes 'self'."""
+        out = {}
+        self_ns = self._ns_key_for_pid("self")
+        if self_ns is not None and self_ns in self.ns_maps:
+            out["self"] = self.ns_maps[self_ns]
+        for pid, ns in self.pid_to_ns.items():
+            if ns in self.ns_maps:
+                out[pid] = self.ns_maps[ns]
+        return out
 
     def get_mountinfo(self, pid):
         return f"/proc/{pid}/mountinfo"
@@ -257,14 +279,43 @@ class MountsMap:
     def _pid_key(pid):
         return str(pid)
 
+    def _ns_key_for_pid(self, pid):
+        """Return mount-ns identity for pid, or None if the process is gone."""
+        key = self._pid_key(pid)
+        if key == "self":
+            if self._self_ns is None:
+                try:
+                    self._self_ns = os.readlink("/proc/self/ns/mnt")
+                except OSError:
+                    self._self_ns = "self"
+            return self._self_ns
+        cached = self.pid_to_ns.get(key)
+        if cached is not None:
+            return cached
+        try:
+            ns = os.readlink(f"/proc/{key}/ns/mnt")
+        except OSError:
+            return None
+        self.pid_to_ns[key] = ns
+        return ns
+
     def purge_stale_pids(self):
-        """Drop mount caches for processes that no longer exist."""
-        for pid in list(self.pid_maps):
-            if pid == "self":
-                continue
+        """Drop pid→ns links for exited processes; drop ns tables with no users."""
+        for pid in list(self.pid_to_ns):
             if not Path("/proc/%s" % pid).exists():
-                del self.pid_maps[pid]
-        logger.debug("MountsMap: purged stale pids, remaining=%s", list(self.pid_maps))
+                del self.pid_to_ns[pid]
+        live_ns = set(self.pid_to_ns.values())
+        self_ns = self._ns_key_for_pid("self")
+        if self_ns is not None:
+            live_ns.add(self_ns)
+        for ns in list(self.ns_maps):
+            if ns not in live_ns:
+                del self.ns_maps[ns]
+        logger.debug(
+            "MountsMap: purged stale pids, pid_to_ns=%s ns_maps=%d",
+            list(self.pid_to_ns),
+            len(self.ns_maps),
+        )
 
     def refresh_map_mountinfo(self, pid="self"):
         by_mnt_id = {}
@@ -273,10 +324,6 @@ class MountsMap:
             mounts = open(self.get_mountinfo(pid)).readlines()
         except OSError:
             logger.debug("MountsMap: pid %s mountinfo unavailable", pid)
-            self.pid_maps[self._pid_key(pid)] = {
-                "by_mnt_id": by_mnt_id,
-                "by_devt": by_devt,
-            }
             return
 
         for mount in mounts:
@@ -291,14 +338,46 @@ class MountsMap:
             mi = MountInfo(mountpoint, device)
             by_mnt_id[mnt_id] = mi
             by_devt[devt] = mi
-        self.pid_maps[self._pid_key(pid)] = {
+
+        ns = self._ns_key_for_pid(pid)
+        if ns is None:
+            return
+        self.ns_maps[ns] = {
             "by_mnt_id": by_mnt_id,
             "by_devt": by_devt,
         }
+        key = self._pid_key(pid)
+        if key != "self":
+            self.pid_to_ns[key] = ns
 
     def devt_to_str(self, st_dev):
         MINORBITS = 20
         return "{}:{}".format(st_dev >> MINORBITS, st_dev & 2**MINORBITS-1)
+
+    def _lookup(self, ns, mnt_id, dev, pid):
+        if ns is None:
+            return None
+        maps = self.ns_maps.get(ns)
+        if not maps:
+            return None
+        by_mnt_id = maps["by_mnt_id"]
+        by_devt = maps["by_devt"]
+        if self.mnt_id_segmentation and mnt_id:
+            mi = by_mnt_id.get(str(int(mnt_id)))
+            if mi is not None:
+                logger.debug(
+                    f"mount-resolve pid={pid} mnt_id={mnt_id or 0} sbdev={dev} "
+                    f"via=mnt_id ns={ns} -> {mi}"
+                )
+                return mi
+        mi = by_devt.get(dev)
+        if mi is not None:
+            logger.debug(
+                f"mount-resolve pid={pid} mnt_id={mnt_id or 0} sbdev={dev} "
+                f"via=sbdev ns={ns} -> {mi}"
+            )
+            return mi
+        return None
 
     def get_mountpoint(self, mnt_id, sbdev, pid="self"):
         """
@@ -306,38 +385,34 @@ class MountsMap:
         (struct mount::mnt_id) then sbdev; otherwise sbdev (major:minor) only.
         """
         dev = self.devt_to_str(sbdev)
-        key = self._pid_key(pid)
+        ns = self._ns_key_for_pid(pid)
 
-        def _lookup():
-            maps = self.pid_maps.get(key)
-            if not maps:
-                return None
-            by_mnt_id = maps["by_mnt_id"]
-            by_devt = maps["by_devt"]
-            if self.mnt_id_segmentation and mnt_id:
-                mi = by_mnt_id.get(str(int(mnt_id)))
-                if mi is not None:
-                    logger.debug(f"mount-resolve pid={pid} mnt_id={mnt_id or 0} sbdev={dev} via=mnt_id -> {mi}")
-                    return mi
-            mi = by_devt.get(dev)
-            if mi is not None:
-                logger.debug(f"mount-resolve pid={pid} mnt_id={mnt_id or 0} sbdev={dev} via=sbdev -> {mi}")
-                return mi
-            return None
+        if ns is not None:
+            res = self._lookup(ns, mnt_id, dev, pid)
+            if res is not None:
+                return res
+            # Attempt refresh once for this ns. refresh_map_mountinfo no-ops if
+            # /proc/<pid>/mountinfo is gone (typical for exited tasks).
+            self.refresh_map_mountinfo(pid)
+            ns = self._ns_key_for_pid(pid) or ns
+            res = self._lookup(ns, mnt_id, dev, pid)
+            if res is not None:
+                return res
 
-        res = _lookup()
-        if res is not None:
-            return res
-        self.refresh_map_mountinfo(pid)
-        res = _lookup()
+        # Dead / unknown pid: use collector mount ns without forced re-read first.
+        self_ns = self._ns_key_for_pid("self")
+        res = self._lookup(self_ns, mnt_id, dev, pid)
         if res is not None:
             return res
         self.refresh_map_mountinfo("self")
-        key = "self"
-        res = _lookup()
+        res = self._lookup(self_ns, mnt_id, dev, pid)
         if res is not None:
             return res
-        logger.warning("No mountpoint found for pid:{} mnt_id:{} devt:{}".format(pid, mnt_id or 0, dev))
+        logger.warning(
+            "No mountpoint found for pid:{} mnt_id:{} devt:{}".format(
+                pid, mnt_id or 0, dev
+            )
+        )
         return None
 
 class PidEnvMap:
@@ -365,7 +440,6 @@ class PidEnvMap:
 
     def insert(self, pid, envs):
         self.pidmap[str(pid)] = envs
-        self.mounts_map.refresh_map_mountinfo(pid)
         logger.debug("PidEnvMap: insert pid[%d]" % pid)
         logger.debug(self.pidmap)
 
