@@ -34,6 +34,8 @@ from vnfs_collector.nfsops import (
     MountsMap,
     EnvTracer,
     MaintenanceScheduler,
+    resolve_export_metrics,
+    STATKEYS,
     logger,
 )
 from vnfs_collector.bpf_mount_offsets import vfsmount_to_mnt_id_delta
@@ -202,9 +204,19 @@ conf_parser.add_argument(
 )
 conf_parser.add_argument(
     "--counts-map-size", type=int, default=65536,
-    help="Max entries in the BPF counts hash map (unique pid/comm/mount keys per interval). "
+    help="Max entries in the BPF counts hash map (unique tgid/comm/mount keys per interval). "
          "Raise on busy nodes if batch drain hits "
          "ENOSPC (collector falls back and warns; raise this to avoid dropped keys)."
+)
+conf_parser.add_argument(
+    "--normalize-comm", type=maybe_bool_parse, default=False,
+    help="When true, normalize io_uring COMMs: iou-wrk-<pid>/iou-sqp-<pid> become "
+         "iou-wrk/iou-sqp before stats are emitted to any sink."
+)
+conf_parser.add_argument(
+    "--export-metrics", type=maybe_list_parse, default=None,
+    help="Comma-separated allowlist of STATKEYS to export (e.g. READ_BYTES,WRITE_BYTES,"
+         "READ_COUNT). Default: all metrics included."
 )
 conf_parser.add_argument(
     "--vdb-schema-refresh-interval",
@@ -265,6 +277,15 @@ async def _exec():
         if invalid_fields:
             conf_parser.error(f"Invalid anonymized fields specified: {', '.join(invalid_fields)}")
 
+    if args.export_metrics:
+        try:
+            args.export_metrics = resolve_export_metrics(args.export_metrics)
+        except ValueError as e:
+            conf_parser.error(
+                f"Invalid --export-metrics value: {e}. "
+                f"Valid names include: {', '.join(sorted(STATKEYS))}"
+            )
+
     logger.info(f"BPF version: {__version__}")
     try:
         collector_version = BASE_PATH.joinpath("version.txt").read_text().strip('\n')
@@ -286,6 +307,8 @@ async def _exec():
         ("mnt-id-segmentation", args.mnt_id_segmentation),
         ("track-lookup-access", args.track_lookup_access),
         ("counts-map-size", args.counts_map_size),
+        ("normalize-comm", args.normalize_comm),
+        ("export-metrics", args.export_metrics),
     ]
     if args.envs_from_vdb_schema:
         display_options.append(("vdb-schema-refresh-interval", args.vdb_schema_refresh_interval))
@@ -412,6 +435,8 @@ async def _exec():
             filter_tags=args.envs,
             filter_condition=args.tag_filter,
             anon_fields=args.anon_fields,
+            normalize_comm_names=args.normalize_comm,
+            export_metrics=args.export_metrics,
         )
         if not data.empty:
             samples_batch.append(data)
