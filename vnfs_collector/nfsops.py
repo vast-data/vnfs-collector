@@ -17,6 +17,7 @@ import time
 
 import numpy
 import socket
+from typing import Optional
 from threading import Thread
 from datetime import datetime
 from pathlib import Path
@@ -128,9 +129,9 @@ def normalize_comm(comm: str) -> str:
     return comm
 
 
-def resolve_export_metrics(names: list | None) -> list | None:
+def resolve_export_metrics(names: Optional[list]) -> Optional[list]:
     """Validate/normalize --export-metrics names; None means all STATKEYS.
-    prometheus format with prefix is also acceptable. For intance:
+    prometheus format with prefix is also acceptable. For instance:
     vnfs_READ_BYTES, vnfs_WRITE_COUNT
     """
     if not names:

@@ -1,6 +1,8 @@
 # CHANGELOG
 
 ## Version 1.9
+**Upgrade note:** Prometheus and OTEL sinks now omit zero-valued samples by
+default (`--omit-zero-samples`, default true).
 * cut busy-node CPU/memory: BPF counts key is tgid-only. MountsMap is keyed by mount
   namespace, re-reads each namespace's mountinfo at most once per collection
   pass and remembers unresolvable mounts for the rest of the pass; tagged execs
