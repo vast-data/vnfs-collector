@@ -1,7 +1,7 @@
 Source: vnfs-collector
 Section: unknown
 Priority: extra
-Maintainer: Vast Data
+Maintainer: VAST Data <support@vastdata.com>
 Build-Depends: debhelper
 
 Package: vnfs-collector
