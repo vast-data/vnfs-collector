@@ -1,9 +1,8 @@
-"""Counts-map size wiring and optional privileged NFS e2e.
+"""Privileged counts-map NFS e2e (excluded from default ``pytest tests/``).
 
-Light checks always run (subprocess --ebpf). The full loopback-NFS test is
-gated by VNFS_E2E=1 and needs root, nfs-kernel-server, and CAP for BPF/kprobes:
+Needs root, nfs-kernel-server, bcc, and::
 
-  sudo VNFS_E2E=1 venv/bin/pytest tests/test_counts_map_e2e.py -m e2e -v -s
+  sudo VNFS_E2E=1 venv/bin/pytest tests/e2e/test_counts_map.py -m e2e -v -s
 """
 
 from __future__ import annotations
@@ -20,8 +19,6 @@ import time
 from pathlib import Path
 
 import pytest
-
-from vnfs_collector.main import _exec
 
 MAP_SIZE = 32
 WORKER_COUNT = 120
@@ -55,19 +52,6 @@ def _tee_pipe(pipe, log_path: Path, stop: threading.Event):
             sys.stdout.flush()
             log_f.write(line)
             log_f.flush()
-
-
-@pytest.mark.asyncio
-async def test_counts_map_size_injected_into_ebpf_text(cli_factory, capfd):
-    """--counts-map-size must reach the BPF C text (no real bcc / subprocess)."""
-    cli_factory(f"-d=screen --ebpf --counts-map-size={MAP_SIZE}")
-    with pytest.raises(SystemExit) as exc:
-        await _exec()
-    assert exc.value.code in (0, None)
-    out, err = capfd.readouterr()
-    text = out + err
-    assert f"#define COUNTS_MAX_ENTRIES {MAP_SIZE}" in text
-    assert "BPF_HASH(counts, struct info_t, struct stats_t, COUNTS_MAX_ENTRIES)" in text
 
 
 def _have_e2e_prereqs():

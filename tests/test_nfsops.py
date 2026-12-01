@@ -7,6 +7,8 @@ from vnfs_collector.nfsops import (
     group_stats,
     filter_stats,
     anonymize_stats,
+    normalize_comm,
+    resolve_export_metrics,
     MountInfo,
     MountsMap,
     PidEnvMap,
@@ -16,6 +18,12 @@ from vnfs_collector.nfsops import (
 from tests.conftest import ROOT
 
 import pandas.testing as pdt
+
+
+@staticmethod
+def _ns_by_pid(pid):
+    """Deterministic ns key per pid for unit tests (avoids real /proc ns)."""
+    return f"ns:{pid}"
 
 
 def test_group_stats_by_comm(data):
@@ -116,6 +124,7 @@ def test_remote_path(addr, remote_path):
     assert mount_info.remote_path == remote_path
 
 
+@patch.object(MountsMap, "_read_ns", _ns_by_pid)
 @patch.object(MountsMap, "get_mountinfo", MagicMock(return_value=f"{ROOT}/data/mounts_self"))
 def test_refresh_map_mountinfo():
     mounts_map = MountsMap()
@@ -134,6 +143,7 @@ def test_refresh_map_mountinfo():
     assert by_devt["0:69"].device == "172.17.0.2:/"
 
 
+@patch.object(MountsMap, "_read_ns", _ns_by_pid)
 @patch.object(MountsMap, "get_mountinfo", MagicMock(return_value=f"{ROOT}/data/mounts_self"))
 def test_get_mountpoint_ignores_mnt_id_when_segmentation_disabled():
     mounts_map = MountsMap(mnt_id_segmentation=False)
@@ -142,6 +152,7 @@ def test_get_mountpoint_ignores_mnt_id_when_segmentation_disabled():
     assert mount_info.mountpoint == "/mnt/test"
 
 
+@patch.object(MountsMap, "_read_ns", _ns_by_pid)
 @patch.object(MountsMap, "get_mountinfo", MagicMock(return_value=f"{ROOT}/data/mounts_self"))
 def test_get_mountpoint_sbdev_fallback():
     mounts_map = MountsMap()
@@ -164,6 +175,7 @@ def _mountinfo_side_effect(pid):
     raise NotImplementedError()
 
 
+@patch.object(MountsMap, "_read_ns", _ns_by_pid)
 @patch.object(MountsMap, "get_mountinfo", side_effect=_mountinfo_side_effect)
 def test_get_mount_info_from_different_mountinfo_files(*_):
     mounts_map = MountsMap()
@@ -184,7 +196,7 @@ def test_get_mount_info_from_different_mountinfo_files(*_):
     assert set(mounts_map.pid_maps["162148"]["by_mnt_id"]) == {'3518'}
     assert "162149" not in mounts_map.pid_maps
 
-    # Same mnt_id/devt, different mount namespace -> separate per-pid maps
+    # Same mnt_id/devt, different mount namespace -> separate ns tables
     mount_info = mounts_map.get_mountpoint(3518, 420, "162149")
     assert mount_info.remote_path == "/remote"
     assert mount_info.mountpoint == "/mnt/mydir2"
@@ -192,6 +204,7 @@ def test_get_mount_info_from_different_mountinfo_files(*_):
     assert mounts_map.pid_maps["162149"]["by_mnt_id"]["3518"].mountpoint == "/mnt/mydir2"
 
 
+@patch.object(MountsMap, "_read_ns", _ns_by_pid)
 @patch.object(MountsMap, "get_mountinfo", side_effect=_mountinfo_side_effect)
 def test_mounts_map_purge_stale_pids(*_):
     from pathlib import Path
@@ -199,6 +212,7 @@ def test_mounts_map_purge_stale_pids(*_):
     mounts_map = MountsMap()
     mounts_map.get_mountpoint(3518, 420, "162148")
     assert "162148" in mounts_map.pid_maps
+    assert "ns:162148" in mounts_map.ns_maps
 
     real_exists = Path.exists
 
@@ -210,15 +224,48 @@ def test_mounts_map_purge_stale_pids(*_):
     with patch.object(Path, "exists", exists):
         mounts_map.purge_stale_pids()
 
+    assert "162148" not in mounts_map.pid_to_ns
     assert "162148" not in mounts_map.pid_maps
+    assert "ns:162148" not in mounts_map.ns_maps
     assert "self" in mounts_map.pid_maps
+
+
+@patch.object(MountsMap, "_read_ns", _ns_by_pid)
+@patch.object(MountsMap, "get_mountinfo", MagicMock(return_value=f"{ROOT}/data/mounts_self"))
+def test_get_mountpoint_dead_pid_uses_cached_self_without_reread():
+    mounts_map = MountsMap()
+    # Prime self cache
+    assert mounts_map.get_mountpoint(2585, 321, "self") is not None
+    refreshes = {"n": 0}
+    real_refresh = mounts_map.refresh_map_mountinfo
+
+    def counted(pid="self"):
+        refreshes["n"] += 1
+        return real_refresh(pid)
+
+    mounts_map.refresh_map_mountinfo = counted
+
+    def ns_dead_or_self(self, pid):
+        if str(pid) == "self":
+            return "ns:self"
+        return None  # dead / unknown
+
+    with patch.object(MountsMap, "_ns_key_for_pid", ns_dead_or_self):
+        for _ in range(100):
+            mi = mounts_map.get_mountpoint(2585, 321, "999999")
+            assert mi is not None
+            assert mi.mountpoint == "/mnt/test"
+
+    # Must not re-read self mountinfo on every dead-pid miss
+    assert refreshes["n"] == 0
 
 
 def test_maintenance_scheduler_purges_mounts_without_env_tracer():
     from pathlib import Path
 
     mounts_map = MountsMap()
-    mounts_map.pid_maps["162148"] = {"by_mnt_id": {}, "by_devt": {}}
+    mounts_map.ns_maps["ns:162148"] = {"by_mnt_id": {}, "by_devt": {}}
+    mounts_map.pid_to_ns["162148"] = "ns:162148"
     pid_env_map = PidEnvMap(mounts_map=mounts_map, vaccum_interval=60)
     scheduler = MaintenanceScheduler(
         mounts_map=mounts_map,
@@ -236,18 +283,202 @@ def test_maintenance_scheduler_purges_mounts_without_env_tracer():
 
     with patch.object(Path, "exists", exists):
         scheduler._purge_mounts_if_needed()
-        assert "162148" in mounts_map.pid_maps
+        assert "162148" in mounts_map.pid_to_ns
 
         scheduler._mounts_start = datetime.datetime.now() - datetime.timedelta(seconds=61)
         scheduler._purge_mounts_if_needed()
 
-    assert "162148" not in mounts_map.pid_maps
-    assert "self" in mounts_map.pid_maps
+    assert "162148" not in mounts_map.pid_to_ns
+    assert "ns:162148" not in mounts_map.ns_maps
+
+
+def test_pid_env_map_insert_reads_mountinfo_once_per_ns():
+    mounts_map = MountsMap()
+    pid_env_map = PidEnvMap(mounts_map=mounts_map, vaccum_interval=60)
+    ns = {"42": "ns:A", "43": "ns:A", "44": "ns:B"}
+    with patch.object(MountsMap, "_read_ns", staticmethod(lambda pid: ns.get(str(pid)))), \
+         patch.object(mounts_map, "refresh_map_mountinfo") as refresh:
+        refresh.side_effect = lambda pid: mounts_map.ns_maps.setdefault(
+            ns[str(pid)], {"by_mnt_id": {}, "by_devt": {}}
+        )
+        pid_env_map.insert(42, {"JOB": "1"})
+        pid_env_map.insert(43, {"JOB": "1"})
+        pid_env_map.insert(44, {"JOB": "2"})
+    assert [c.args[0] for c in refresh.call_args_list] == ["42", "44"]
+    assert mounts_map.pid_to_ns == {"42": "ns:A", "43": "ns:A", "44": "ns:B"}
+    assert pid_env_map.pidmap["42"] == {"JOB": "1"}
+
+
+@patch.object(MountsMap, "_read_ns", _ns_by_pid)
+@patch.object(MountsMap, "get_mountinfo", side_effect=_mountinfo_side_effect)
+def test_dead_tagged_pid_resolves_in_exec_time_ns(*_):
+    mounts_map = MountsMap()
+    mounts_map.note_pid(162148)  # exec event while the process is alive
+
+    # Process exits: its ns link can no longer be read.
+    with patch.object(MountsMap, "_read_ns", staticmethod(
+        lambda pid: "ns:self" if pid == "self" else None
+    )):
+        mount_info = mounts_map.get_mountpoint(3518, 420, 162148)
+    assert mount_info.mountpoint == "/mnt/mydir"
+
+
+@patch.object(MountsMap, "get_mountinfo", side_effect=_mountinfo_side_effect)
+def test_reused_pid_does_not_overwrite_other_ns_table(*_):
+    ns = {"self": "ns:self", "162148": "ns:A"}
+    with patch.object(MountsMap, "_read_ns", staticmethod(lambda pid: ns.get(str(pid)))):
+        mounts_map = MountsMap()
+        assert mounts_map.get_mountpoint(3518, 420, 162148).mountpoint == "/mnt/mydir"
+        table_a = mounts_map.ns_maps["ns:A"]
+
+        # pid 162148 exits and the number is reused in another mount ns.
+        ns["162148"] = "ns:B"
+        mounts_map.begin_pass()
+        mounts_map.refresh_map_mountinfo(162148)
+
+    assert mounts_map.ns_maps["ns:A"] is table_a
+    assert "ns:B" in mounts_map.ns_maps
+    assert mounts_map.pid_to_ns["162148"] == "ns:B"
+
+
+@patch.object(MountsMap, "_read_ns", _ns_by_pid)
+@patch.object(MountsMap, "get_mountinfo", MagicMock(return_value=f"{ROOT}/data/mounts_self"))
+@patch("vnfs_collector.nfsops.logger")
+def test_unresolved_dead_pid_rereads_self_once_per_pass(mock_logger):
+    mounts_map = MountsMap()
+    real_refresh = mounts_map.refresh_map_mountinfo
+    calls = []
+
+    def counted(pid="self"):
+        calls.append(str(pid))
+        return real_refresh(pid)
+
+    mounts_map.refresh_map_mountinfo = counted
+    dead = staticmethod(lambda pid: "ns:self" if pid == "self" else None)
+    with patch.object(MountsMap, "_read_ns", dead):
+        mounts_map.begin_pass()
+        for pid in range(1000, 1100):
+            assert mounts_map.get_mountpoint(7777, 999, pid) is None
+        assert calls == ["self"]
+        assert mock_logger.warning.call_count == 1
+
+        mounts_map.begin_pass()
+        assert mounts_map.get_mountpoint(7777, 999, 2000) is None
+        assert calls == ["self", "self"]
+
+
+@patch.object(MountsMap, "_read_ns", _ns_by_pid)
+@patch.object(MountsMap, "get_mountinfo", side_effect=_mountinfo_side_effect)
+def test_live_ns_miss_rereads_mountinfo_once_per_pass(*_):
+    mounts_map = MountsMap()
+    mounts_map.begin_pass()
+    assert mounts_map.get_mountpoint(3518, 420, 162148) is not None
+    with patch.object(mounts_map, "refresh_map_mountinfo",
+                      wraps=mounts_map.refresh_map_mountinfo) as refresh:
+        for _ in range(50):
+            mounts_map.get_mountpoint(9999, 999, 162148)
+        assert refresh.call_count == 1  # self ns only; ns:162148 already re-read
+        mounts_map.begin_pass()
+        mounts_map.get_mountpoint(9999, 999, 162148)
+        assert refresh.call_count == 3
+
+
+@patch.object(MountsMap, "_read_ns", _ns_by_pid)
+@patch.object(MountsMap, "get_mountinfo", side_effect=_mountinfo_side_effect)
+def test_pids_in_one_ns_share_a_single_table(*_):
+    ns = {"self": "ns:self", "162148": "ns:A", "162149": "ns:A"}
+    with patch.object(MountsMap, "_read_ns", staticmethod(lambda pid: ns.get(str(pid)))):
+        mounts_map = MountsMap()
+        mounts_map.get_mountpoint(3518, 420, 162148)
+        with patch.object(mounts_map, "refresh_map_mountinfo") as refresh:
+            assert mounts_map.get_mountpoint(3518, 420, 162149).mountpoint == "/mnt/mydir"
+            refresh.assert_not_called()
+    assert set(mounts_map.ns_maps) == {"ns:self", "ns:A"}
+    assert mounts_map.pid_maps["162148"] is mounts_map.pid_maps["162149"]
+
+
+def test_note_pid_of_exited_process_is_noop():
+    mounts_map = MountsMap()
+    before = dict(mounts_map.ns_maps)
+    with patch.object(MountsMap, "_read_ns", staticmethod(lambda pid: None)), \
+         patch.object(mounts_map, "refresh_map_mountinfo") as refresh:
+        mounts_map.note_pid(4242)
+    refresh.assert_not_called()
+    assert "4242" not in mounts_map.pid_to_ns
+    assert mounts_map.ns_maps == before
+
+
+def test_unreadable_mountinfo_does_not_create_empty_table():
+    mounts_map = MountsMap()
+    before = dict(mounts_map.ns_maps)
+    with patch.object(MountsMap, "_read_ns", staticmethod(lambda pid: "ns:gone")), \
+         patch.object(MountsMap, "get_mountinfo", return_value="/nonexistent/mountinfo"):
+        assert mounts_map.refresh_map_mountinfo(4242) is None
+    assert mounts_map.ns_maps == before
+    assert "4242" not in mounts_map.pid_to_ns
+
+
+def test_reused_live_pid_resolves_in_its_current_ns(tmp_path):
+    ns_b_mountinfo = tmp_path / "mounts_reused"
+    ns_b_mountinfo.write_text(
+        "4000 30 0:421 / /scratch rw,relatime - nfs4 172.17.0.6:/b rw,vers=4.2\n"
+    )
+    files = {
+        "self": f"{ROOT}/data/mounts_self",
+        "162148": f"{ROOT}/data/mounts_162148",
+    }
+    ns = {"self": "ns:self", "162148": "ns:A"}
+    with patch.object(MountsMap, "_read_ns", staticmethod(lambda pid: ns.get(str(pid)))), \
+         patch.object(MountsMap, "get_mountinfo", lambda self, pid: files[str(pid)]):
+        mounts_map = MountsMap()
+        mounts_map.begin_pass()
+        assert mounts_map.get_mountpoint(3518, 420, 162148).mountpoint == "/mnt/mydir"
+        table_a = mounts_map.ns_maps["ns:A"]
+
+        # pid exits; the number is reused by a process in ns B before the vacuum.
+        ns["162148"] = "ns:B"
+        files["162148"] = str(ns_b_mountinfo)
+        mounts_map.begin_pass()
+        assert mounts_map.get_mountpoint(4000, 421, 162148).mountpoint == "/scratch"
+
+    assert mounts_map.pid_to_ns["162148"] == "ns:B"
+    assert mounts_map.ns_maps["ns:A"] is table_a
+    assert table_a["by_mnt_id"]["3518"].mountpoint == "/mnt/mydir"
+
+
+@patch.object(MountsMap, "get_mountinfo", side_effect=_mountinfo_side_effect)
+def test_purge_keeps_shared_ns_table_while_a_member_is_alive(*_):
+    from pathlib import Path
+
+    ns = {"self": "ns:self", "162148": "ns:A", "162149": "ns:A"}
+    with patch.object(MountsMap, "_read_ns", staticmethod(lambda pid: ns.get(str(pid)))):
+        mounts_map = MountsMap()
+        mounts_map.note_pid(162148)
+        mounts_map.note_pid(162149)
+
+    alive = {"/proc/162149"}
+    real_exists = Path.exists
+
+    def exists(self):
+        if str(self).startswith("/proc/1621"):
+            return str(self) in alive
+        return real_exists(self)
+
+    with patch.object(Path, "exists", exists):
+        mounts_map.purge_stale_pids()
+        assert "ns:A" in mounts_map.ns_maps
+        assert set(mounts_map.pid_to_ns) == {"162149"}
+
+        alive.clear()
+        mounts_map.purge_stale_pids()
+    assert "ns:A" not in mounts_map.ns_maps
+    assert "ns:self" in mounts_map.ns_maps
 
 
 def test_pid_env_map_vaccum_does_not_purge_mounts():
     mounts_map = MountsMap()
-    mounts_map.pid_maps["162148"] = {"by_mnt_id": {}, "by_devt": {}}
+    mounts_map.ns_maps["ns:162148"] = {"by_mnt_id": {}, "by_devt": {}}
+    mounts_map.pid_to_ns["162148"] = "ns:162148"
     pid_env_map = PidEnvMap(mounts_map=mounts_map, vaccum_interval=60)
     pid_env_map.pidmap["162148"] = {"JOBID": "1"}
 
@@ -257,6 +488,23 @@ def test_pid_env_map_vaccum_does_not_purge_mounts():
             pid_env_map.vaccum()
         purge.assert_not_called()
     assert "162148" not in pid_env_map.pidmap
+
+
+def test_normalize_comm_iou_workers():
+    assert normalize_comm("iou-wrk-12345") == "iou-wrk"
+    assert normalize_comm("iou-sqp-99") == "iou-sqp"
+    assert normalize_comm("python3") == "python3"
+    assert normalize_comm("iou-wrk-foo") == "iou-wrk-foo"
+
+
+def test_resolve_export_metrics():
+    assert resolve_export_metrics(None) is None
+    assert resolve_export_metrics(["READ_BYTES", "vnfs_WRITE_BYTES"]) == [
+        "READ_BYTES",
+        "WRITE_BYTES",
+    ]
+    with pytest.raises(ValueError):
+        resolve_export_metrics(["NOT_A_METRIC"])
 
 
 @patch("vnfs_collector.nfsops.BPF")

@@ -38,6 +38,21 @@ class TestMainSuite:
         out, err = capfd.readouterr()
         assert "--counts-map-size must be >= 1" in err
 
+    async def test_counts_map_size_injected_into_ebpf_text(self, capfd, cli_factory):
+        """--counts-map-size must reach the BPF C text (no real bcc / NFS)."""
+        map_size = 32
+        cli_factory(f"-d=screen --ebpf --counts-map-size={map_size}")
+        with pytest.raises(SystemExit) as exc:
+            await _exec()
+        assert exc.value.code in (0, None)
+        out, err = capfd.readouterr()
+        text = out + err
+        assert f"#define COUNTS_MAX_ENTRIES {map_size}" in text
+        assert (
+            "BPF_HASH(counts, struct info_t, struct stats_t, COUNTS_MAX_ENTRIES)"
+            in text
+        )
+
     @pytest.mark.parametrize("from_config", [True, False])
     @pytest.mark.parametrize(
         "cmd, expected_error",

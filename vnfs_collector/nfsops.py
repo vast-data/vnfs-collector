@@ -11,11 +11,13 @@
 
 import os
 import re
+import sys
 import argparse
 import time
 
 import numpy
 import socket
+from typing import Optional
 from threading import Thread
 from datetime import datetime
 from pathlib import Path
@@ -116,6 +118,37 @@ def nstosec(val_in_ns):
     return float(val_in_ns) / 1000000000
 
 
+def normalize_comm(comm: str) -> str:
+    """Strip trailing -<pid> from io_uring worker names (cardinality explosion)."""
+    if not comm:
+        return comm
+    if comm.startswith("iou-wrk-") or comm.startswith("iou-sqp-"):
+        base, sep, rest = comm.rpartition("-")
+        if sep and rest.isdigit():
+            return base
+    return comm
+
+
+def resolve_export_metrics(names: Optional[list]) -> Optional[list]:
+    """Validate/normalize --export-metrics names; None means all STATKEYS.
+    prometheus format with prefix is also acceptable. For instance:
+    vnfs_READ_BYTES, vnfs_WRITE_COUNT
+    """
+    if not names:
+        return None
+    resolved = []
+    for raw in names:
+        name = raw.strip()
+        if name.startswith("vnfs_"):
+            name = name[len("vnfs_"):]
+        name = name.upper()
+        if name not in STATKEYS:
+            raise ValueError(name)
+        if name not in resolved:
+            resolved.append(name)
+    return resolved
+
+
 def group_stats(data: pd.DataFrame, group_fields: list):
     """
     Group dataframe by provided group fields.
@@ -142,8 +175,9 @@ def group_stats(data: pd.DataFrame, group_fields: list):
         ls    1           0  ...  47fcdb40cfb7  1000    {}
         ls    2           0  ...  47fcdb40cfb7  1000    {}
     """
-    # Define aggregation functions for statistical fields
-    agg_funcs = {col: "sum" for col in STATKEYS.keys()}
+    # Define aggregation functions for statistical fields present in the frame
+    # (may be a subset when --export-metrics is set).
+    agg_funcs = {col: "sum" for col in STATKEYS.keys() if col in data.columns}
     # Define aggregation functions for non-statistical fields
     agg_funcs.update(
         {
@@ -244,11 +278,41 @@ class MutableEnvsMixin:
 
 
 class MountsMap:
+    """NFS mount cache keyed by mount namespace (not per pid).
+
+    One mountinfo table is shared by all tasks in the same mnt ns. Dead pids fall
+    back to the collector's own ns. Each ns table is re-read at most once per
+    collection pass (begin_pass), and unresolvable (mnt_id, sbdev) pairs are
+    remembered for the rest of the pass.
+    """
+
     def __init__(self, mnt_id_segmentation=True):
-        # pid (str) -> {"by_mnt_id": {mnt_id: MountInfo}, "by_devt": {devt: MountInfo}}
-        self.pid_maps = {}
+        # ns_key -> {"by_mnt_id": {mnt_id: MountInfo}, "by_devt": {devt: MountInfo}}
+        self.ns_maps = {}
+        # pid (str) -> ns_key
+        self.pid_to_ns = {}
+        self._self_ns = None
         self.mnt_id_segmentation = mnt_id_segmentation
+        self._refreshed_ns = set()
+        self._unresolved = set()
         self.refresh_map_mountinfo("self")
+
+    def begin_pass(self):
+        """Start a collection pass: allow one more re-read per ns, forget misses."""
+        self._refreshed_ns = set()
+        self._unresolved = set()
+
+    @property
+    def pid_maps(self):
+        """Test/compat view: pid -> mount maps (via pid_to_ns). Includes 'self'."""
+        out = {}
+        self_ns = self._ns_key_for_pid("self")
+        if self_ns is not None and self_ns in self.ns_maps:
+            out["self"] = self.ns_maps[self_ns]
+        for pid, ns in self.pid_to_ns.items():
+            if ns in self.ns_maps:
+                out[pid] = self.ns_maps[ns]
+        return out
 
     def get_mountinfo(self, pid):
         return f"/proc/{pid}/mountinfo"
@@ -257,27 +321,76 @@ class MountsMap:
     def _pid_key(pid):
         return str(pid)
 
+    @staticmethod
+    def _read_ns(pid):
+        """Read the current mount-ns link of pid (uncached), or None if gone."""
+        try:
+            return sys.intern(os.readlink(f"/proc/{pid}/ns/mnt"))
+        except OSError:
+            return None
+
+    def _ns_key_for_pid(self, pid):
+        """Return mount-ns identity for pid, or None if the process is gone."""
+        key = self._pid_key(pid)
+        if key == "self":
+            if self._self_ns is None:
+                self._self_ns = self._read_ns("self") or "self"
+            return self._self_ns
+        cached = self.pid_to_ns.get(key)
+        if cached is not None:
+            return cached
+        ns = self._read_ns(key)
+        if ns is None:
+            return None
+        self.pid_to_ns[key] = ns
+        return ns
+
+    def note_pid(self, pid):
+        """Remember a live pid's mount ns so its mounts resolve after it exits.
+
+        Reads mountinfo only the first time a namespace is seen.
+        """
+        key = self._pid_key(pid)
+        ns = self._read_ns(key)
+        if ns is None:
+            return
+        self.pid_to_ns[key] = ns
+        if ns not in self.ns_maps:
+            self.refresh_map_mountinfo(key)
+
     def purge_stale_pids(self):
-        """Drop mount caches for processes that no longer exist."""
-        for pid in list(self.pid_maps):
-            if pid == "self":
-                continue
+        """Drop pid→ns links for exited processes; drop ns tables with no users."""
+        for pid in list(self.pid_to_ns):
             if not Path("/proc/%s" % pid).exists():
-                del self.pid_maps[pid]
-        logger.debug("MountsMap: purged stale pids, remaining=%s", list(self.pid_maps))
+                del self.pid_to_ns[pid]
+        live_ns = set(self.pid_to_ns.values())
+        self_ns = self._ns_key_for_pid("self")
+        if self_ns is not None:
+            live_ns.add(self_ns)
+        for ns in list(self.ns_maps):
+            if ns not in live_ns:
+                del self.ns_maps[ns]
+        logger.debug(
+            "MountsMap: purged stale pids, pid_to_ns=%s ns_maps=%d",
+            list(self.pid_to_ns),
+            len(self.ns_maps),
+        )
 
     def refresh_map_mountinfo(self, pid="self"):
+        """Re-read pid's mountinfo into its ns table. Returns the ns key, or None."""
         by_mnt_id = {}
         by_devt = {}
+        key = self._pid_key(pid)
+        # Read the ns link fresh, not from pid_to_ns: a reused pid may live in
+        # another ns, and its table must not overwrite the old ns entry.
+        ns = self._ns_key_for_pid("self") if key == "self" else self._read_ns(key)
+        if ns is None:
+            return None
         try:
-            mounts = open(self.get_mountinfo(pid)).readlines()
+            mounts = open(self.get_mountinfo(key)).readlines()
         except OSError:
             logger.debug("MountsMap: pid %s mountinfo unavailable", pid)
-            self.pid_maps[self._pid_key(pid)] = {
-                "by_mnt_id": by_mnt_id,
-                "by_devt": by_devt,
-            }
-            return
+            return None
 
         for mount in mounts:
             parts = mount.split()
@@ -291,14 +404,45 @@ class MountsMap:
             mi = MountInfo(mountpoint, device)
             by_mnt_id[mnt_id] = mi
             by_devt[devt] = mi
-        self.pid_maps[self._pid_key(pid)] = {
+
+        # Link the pid before publishing the table so a concurrent
+        # purge_stale_pids sees the ns as live.
+        if key != "self":
+            self.pid_to_ns[key] = ns
+        self.ns_maps[ns] = {
             "by_mnt_id": by_mnt_id,
             "by_devt": by_devt,
         }
+        return ns
 
     def devt_to_str(self, st_dev):
         MINORBITS = 20
         return "{}:{}".format(st_dev >> MINORBITS, st_dev & 2**MINORBITS-1)
+
+    def _lookup(self, ns, mnt_id, dev, pid):
+        if ns is None:
+            return None
+        maps = self.ns_maps.get(ns)
+        if not maps:
+            return None
+        by_mnt_id = maps["by_mnt_id"]
+        by_devt = maps["by_devt"]
+        if self.mnt_id_segmentation and mnt_id:
+            mi = by_mnt_id.get(str(int(mnt_id)))
+            if mi is not None:
+                logger.debug(
+                    f"mount-resolve pid={pid} mnt_id={mnt_id or 0} sbdev={dev} "
+                    f"via=mnt_id ns={ns} -> {mi}"
+                )
+                return mi
+        mi = by_devt.get(dev)
+        if mi is not None:
+            logger.debug(
+                f"mount-resolve pid={pid} mnt_id={mnt_id or 0} sbdev={dev} "
+                f"via=sbdev ns={ns} -> {mi}"
+            )
+            return mi
+        return None
 
     def get_mountpoint(self, mnt_id, sbdev, pid="self"):
         """
@@ -306,38 +450,41 @@ class MountsMap:
         (struct mount::mnt_id) then sbdev; otherwise sbdev (major:minor) only.
         """
         dev = self.devt_to_str(sbdev)
-        key = self._pid_key(pid)
+        ns = self._ns_key_for_pid(pid)
 
-        def _lookup():
-            maps = self.pid_maps.get(key)
-            if not maps:
-                return None
-            by_mnt_id = maps["by_mnt_id"]
-            by_devt = maps["by_devt"]
-            if self.mnt_id_segmentation and mnt_id:
-                mi = by_mnt_id.get(str(int(mnt_id)))
-                if mi is not None:
-                    logger.debug(f"mount-resolve pid={pid} mnt_id={mnt_id or 0} sbdev={dev} via=mnt_id -> {mi}")
-                    return mi
-            mi = by_devt.get(dev)
-            if mi is not None:
-                logger.debug(f"mount-resolve pid={pid} mnt_id={mnt_id or 0} sbdev={dev} via=sbdev -> {mi}")
-                return mi
+        if ns is not None:
+            res = self._lookup(ns, mnt_id, dev, pid)
+            if res is not None:
+                return res
+            if ns not in self._refreshed_ns:
+                # No-op (None) if /proc/<pid> is gone (typical for exited tasks).
+                fresh_ns = self.refresh_map_mountinfo(pid)
+                if fresh_ns is not None:
+                    self._refreshed_ns.add(fresh_ns)
+                    res = self._lookup(fresh_ns, mnt_id, dev, pid)
+                    if res is not None:
+                        return res
+
+        # Dead / unknown pid: fall back to the collector's mount ns.
+        unresolved_key = (mnt_id, dev)
+        if unresolved_key in self._unresolved:
             return None
-
-        res = _lookup()
+        self_ns = self._ns_key_for_pid("self")
+        res = self._lookup(self_ns, mnt_id, dev, pid)
         if res is not None:
             return res
-        self.refresh_map_mountinfo(pid)
-        res = _lookup()
-        if res is not None:
-            return res
-        self.refresh_map_mountinfo("self")
-        key = "self"
-        res = _lookup()
-        if res is not None:
-            return res
-        logger.warning("No mountpoint found for pid:{} mnt_id:{} devt:{}".format(pid, mnt_id or 0, dev))
+        if self_ns not in self._refreshed_ns:
+            self._refreshed_ns.add(self_ns)
+            self.refresh_map_mountinfo("self")
+            res = self._lookup(self_ns, mnt_id, dev, pid)
+            if res is not None:
+                return res
+        self._unresolved.add(unresolved_key)
+        logger.warning(
+            "No mountpoint found for pid:{} mnt_id:{} devt:{}".format(
+                pid, mnt_id or 0, dev
+            )
+        )
         return None
 
 class PidEnvMap:
@@ -365,7 +512,7 @@ class PidEnvMap:
 
     def insert(self, pid, envs):
         self.pidmap[str(pid)] = envs
-        self.mounts_map.refresh_map_mountinfo(pid)
+        self.mounts_map.note_pid(pid)
         logger.debug("PidEnvMap: insert pid[%d]" % pid)
         logger.debug(self.pidmap)
 
@@ -595,7 +742,86 @@ class StatsCollector(MutableEnvsMixin):
         drops_tbl.clear()
         return drops
 
-    def collect_stats(self, interval, squash_pid=False, filter_tags=None, filter_condition=None, anon_fields=None):
+    @staticmethod
+    def _value_to_stat_dict(v):
+        return {
+            "OPEN_COUNT": v.open.count,
+            "OPEN_ERRORS": v.open.errors,
+            "OPEN_DURATION": nstosec(v.open.duration),
+            "CLOSE_COUNT": v.close.count,
+            "CLOSE_ERRORS": v.close.errors,
+            "CLOSE_DURATION": nstosec(v.close.duration),
+            "READ_COUNT": v.read.count,
+            "READ_ERRORS": v.read.errors,
+            "READ_DURATION": nstosec(v.read.duration),
+            "READ_BYTES": v.rbytes,
+            "WRITE_COUNT": v.write.count,
+            "WRITE_ERRORS": v.write.errors,
+            "WRITE_DURATION": nstosec(v.write.duration),
+            "WRITE_BYTES": v.wbytes,
+            "GETATTR_COUNT": v.getattr.count,
+            "GETATTR_ERRORS": v.getattr.errors,
+            "GETATTR_DURATION": nstosec(v.getattr.duration),
+            "SETATTR_COUNT": v.setattr.count,
+            "SETATTR_ERRORS": v.setattr.errors,
+            "SETATTR_DURATION": nstosec(v.setattr.duration),
+            "FLUSH_COUNT": v.flush.count,
+            "FLUSH_ERRORS": v.flush.errors,
+            "FLUSH_DURATION": nstosec(v.flush.duration),
+            "FSYNC_COUNT": v.fsync.count,
+            "FSYNC_ERRORS": v.fsync.errors,
+            "FSYNC_DURATION": nstosec(v.fsync.duration),
+            "LOCK_COUNT": v.lock.count,
+            "LOCK_ERRORS": v.lock.errors,
+            "LOCK_DURATION": nstosec(v.lock.duration),
+            "MMAP_COUNT": v.mmap.count,
+            "MMAP_ERRORS": v.mmap.errors,
+            "MMAP_DURATION": nstosec(v.mmap.duration),
+            "READDIR_COUNT": v.readdir.count,
+            "READDIR_ERRORS": v.readdir.errors,
+            "READDIR_DURATION": nstosec(v.readdir.duration),
+            "CREATE_COUNT": v.create.count,
+            "CREATE_ERRORS": v.create.errors,
+            "CREATE_DURATION": nstosec(v.create.duration),
+            "LINK_COUNT": v.link.count,
+            "LINK_ERRORS": v.link.errors,
+            "LINK_DURATION": nstosec(v.link.duration),
+            "UNLINK_COUNT": v.unlink.count,
+            "UNLINK_ERRORS": v.unlink.errors,
+            "UNLINK_DURATION": nstosec(v.unlink.duration),
+            "SYMLINK_COUNT": v.symlink.count,
+            "SYMLINK_ERRORS": v.symlink.errors,
+            "SYMLINK_DURATION": nstosec(v.symlink.duration),
+            "LOOKUP_COUNT": v.lookup.count,
+            "LOOKUP_ERRORS": v.lookup.errors,
+            "LOOKUP_DURATION": nstosec(v.lookup.duration),
+            "RENAME_COUNT": v.rename.count,
+            "RENAME_ERRORS": v.rename.errors,
+            "RENAME_DURATION": nstosec(v.rename.duration),
+            "ACCESS_COUNT": v.access.count,
+            "ACCESS_ERRORS": v.access.errors,
+            "ACCESS_DURATION": nstosec(v.access.duration),
+            "MKDIR_COUNT": v.mkdir.count,
+            "MKDIR_ERRORS": v.mkdir.errors,
+            "MKDIR_DURATION": nstosec(v.mkdir.duration),
+            "RMDIR_COUNT": v.rmdir.count,
+            "RMDIR_ERRORS": v.rmdir.errors,
+            "RMDIR_DURATION": nstosec(v.rmdir.duration),
+            "LISTXATTR_COUNT": v.listxattr.count,
+            "LISTXATTR_ERRORS": v.listxattr.errors,
+            "LISTXATTR_DURATION": nstosec(v.listxattr.duration),
+        }
+
+    def collect_stats(
+        self,
+        interval,
+        squash_pid=False,
+        filter_tags=None,
+        filter_condition=None,
+        anon_fields=None,
+        normalize_comm_names=False,
+        export_metrics=None,
+    ):
         timestamp = pd.Timestamp.utcnow().astimezone(None).floor("s")
         logger.debug(f"######## collect sample ########")
 
@@ -610,108 +836,85 @@ class StatsCollector(MutableEnvsMixin):
                 drops,
                 max_entries,
             )
-        statistics = []
+
+        if squash_pid:
+            # aggregation by command, tags and mount.
+            # Pid will be squashed eg, if we have the same command but different pids
+            #   COMM TAGS MOUNT  OPEN_COUNT  OPEN_ERRORS  OPEN_DURATION  CLOSE_COUNT ...
+            #   ls   {}   /mnt            0            0            0.0            0 ...
+            group_fields = ["MOUNT", "COMM", "TAGS"]
+        else:
+            # Statistics is aggregated by mount pid and tags. Eg if we have 4 ls commands.
+            # 2 with PID=2811828 and 2 with PID=2811867
+            #   COMM TAGS MOUNT      PID  OPEN_COUNT  OPEN_ERRORS  OPEN_DURATION  CLOSE_COUNT ...
+            #   ls   {}        2811828           0            0            0.0            0 ...
+            #   ls   {}        2811867           0            0            0.0            0 ...
+            group_fields = ["MOUNT", "PID", "TAGS"]
+
+        # Sum map entries straight into one row per final group key so memory
+        # scales with output rows, not map entries. Non-key columns keep the
+        # last-seen value, as group_stats does.
+        self.mounts_map.begin_pass()
+        keep_metrics = set(export_metrics) if export_metrics is not None else None
+        rows = {}
+        tgid_tags = {}
+        mount_cache = {}
         for k, v in drained:
-            output = {
-                    "TIMEDELTA": interval,
-                    "TIMESTAMP":        timestamp,
-                    "HOSTNAME":         self.hostname,
-                    "PID":              k.tgid, # real pid is the thread-group id
-                    "UID":              k.uid,
-                    "COMM":             k.comm.decode('utf-8', 'replace'),
-                    "OPEN_COUNT":       v.open.count,
-                    "OPEN_ERRORS":      v.open.errors,
-                    "OPEN_DURATION":    nstosec(v.open.duration),
-                    "CLOSE_COUNT":      v.close.count,
-                    "CLOSE_ERRORS":     v.close.errors,
-                    "CLOSE_DURATION":   nstosec(v.close.duration),
-                    "READ_COUNT":       v.read.count,
-                    "READ_ERRORS":      v.read.errors,
-                    "READ_DURATION":    nstosec(v.read.duration),
-                    "READ_BYTES":       v.rbytes,
-                    "WRITE_COUNT":      v.write.count,
-                    "WRITE_ERRORS":     v.write.errors,
-                    "WRITE_DURATION":   nstosec(v.write.duration),
-                    "WRITE_BYTES":      v.wbytes,
-                    "GETATTR_COUNT":    v.getattr.count,
-                    "GETATTR_ERRORS":   v.getattr.errors,
-                    "GETATTR_DURATION": nstosec(v.getattr.duration),
-                    "SETATTR_COUNT":    v.setattr.count,
-                    "SETATTR_ERRORS":   v.setattr.errors,
-                    "SETATTR_DURATION": nstosec(v.setattr.duration),
-                    "FLUSH_COUNT":      v.flush.count,
-                    "FLUSH_ERRORS":     v.flush.errors,
-                    "FLUSH_DURATION":   nstosec(v.flush.duration),
-                    "FSYNC_COUNT":      v.fsync.count,
-                    "FSYNC_ERRORS":     v.fsync.errors,
-                    "FSYNC_DURATION":   nstosec(v.fsync.duration),
-                    "LOCK_COUNT":       v.lock.count,
-                    "LOCK_ERRORS":      v.lock.errors,
-                    "LOCK_DURATION":    nstosec(v.lock.duration),
-                    "MMAP_COUNT":       v.mmap.count,
-                    "MMAP_ERRORS":      v.mmap.errors,
-                    "MMAP_DURATION":    nstosec(v.mmap.duration),
-                    "READDIR_COUNT":    v.readdir.count,
-                    "READDIR_ERRORS":   v.readdir.errors,
-                    "READDIR_DURATION": nstosec(v.readdir.duration),
-                    "CREATE_COUNT":     v.create.count,
-                    "CREATE_ERRORS":    v.create.errors,
-                    "CREATE_DURATION":  nstosec(v.create.duration),
-                    "LINK_COUNT":       v.link.count,
-                    "LINK_ERRORS":      v.link.errors,
-                    "LINK_DURATION":    nstosec(v.link.duration),
-                    "UNLINK_COUNT":     v.unlink.count,
-                    "UNLINK_ERRORS":    v.unlink.errors,
-                    "UNLINK_DURATION":  nstosec(v.unlink.duration),
-                    "SYMLINK_COUNT":    v.symlink.count,
-                    "SYMLINK_ERRORS":   v.symlink.errors,
-                    "SYMLINK_DURATION": nstosec(v.symlink.duration),
-                    "LOOKUP_COUNT":     v.lookup.count,
-                    "LOOKUP_ERRORS":    v.lookup.errors,
-                    "LOOKUP_DURATION":  nstosec(v.lookup.duration),
-                    "RENAME_COUNT":     v.rename.count,
-                    "RENAME_ERRORS":    v.rename.errors,
-                    "RENAME_DURATION":  nstosec(v.rename.duration),
-                    "ACCESS_COUNT":     v.access.count,
-                    "ACCESS_ERRORS":    v.access.errors,
-                    "ACCESS_DURATION":  nstosec(v.access.duration),
-                    "MKDIR_COUNT":     v.mkdir.count,
-                    "MKDIR_ERRORS":    v.mkdir.errors,
-                    "MKDIR_DURATION":  nstosec(v.mkdir.duration),
-                    "RMDIR_COUNT":     v.rmdir.count,
-                    "RMDIR_ERRORS":    v.rmdir.errors,
-                    "RMDIR_DURATION":  nstosec(v.rmdir.duration),
-                    "LISTXATTR_COUNT":  v.listxattr.count,
-                    "LISTXATTR_ERRORS": v.listxattr.errors,
-                    "LISTXATTR_DURATION":nstosec(v.listxattr.duration),
-                    "TAGS":         hashabledict(self.pid_env_map.get(k.tgid, self.envs)),
-            }
-            mount_info = self.mounts_map.get_mountpoint(k.mnt_id, k.sbdev, k.tgid)
-            if mount_info:
-                output["MOUNT"] = mount_info.mountpoint
-                output["REMOTE_PATH"] = mount_info.remote_path
+            tgid = k.tgid
+            comm = k.comm.decode("utf-8", "replace")
+            if normalize_comm_names:
+                comm = normalize_comm(comm)
+            tags = tgid_tags.get(tgid)
+            if tags is None:
+                tags = tgid_tags[tgid] = hashabledict(self.pid_env_map.get(tgid, self.envs))
+            mkey = (tgid, k.mnt_id, k.sbdev)
+            if mkey in mount_cache:
+                mount_info = mount_cache[mkey]
             else:
-                output["MOUNT"] = output["REMOTE_PATH"] = ""
+                mount_info = mount_cache[mkey] = self.mounts_map.get_mountpoint(
+                    k.mnt_id, k.sbdev, tgid
+                )
+            if mount_info:
+                mount, remote_path = mount_info.mountpoint, mount_info.remote_path
+            else:
+                mount = remote_path = ""
 
-            statistics.append(output)
+            row_key = (mount, comm if squash_pid else tgid, tags)
+            stats = self._value_to_stat_dict(v)
+            row = rows.get(row_key)
+            if row is None:
+                if keep_metrics is not None:
+                    stats = {n: val for n, val in stats.items() if n in keep_metrics}
+                stats.update(
+                    TIMEDELTA=interval,
+                    TIMESTAMP=timestamp,
+                    HOSTNAME=self.hostname,
+                    PID=tgid,
+                    UID=k.uid,
+                    COMM=comm,
+                    TAGS=tags,
+                    MOUNT=mount,
+                    REMOTE_PATH=remote_path,
+                )
+                rows[row_key] = stats
+                continue
+            for name, val in stats.items():
+                if keep_metrics is None or name in keep_metrics:
+                    row[name] += val
+            row["PID"] = tgid
+            row["UID"] = k.uid
+            row["COMM"] = comm
+            row["REMOTE_PATH"] = remote_path
+        del drained, tgid_tags, mount_cache
 
-        df = pd.DataFrame(statistics)
+        df = pd.DataFrame(list(rows.values()))
+        del rows
         if not df.empty:
             if filter_condition:
                 df = filter_stats(data=df, filter_tags=filter_tags, filter_condition=filter_condition)
-            if squash_pid:
-                # aggregation by command, tags and mount.
-                # Pid will be squashed eg, if we have the same command but different pids
-                #   COMM TAGS MOUNT  OPEN_COUNT  OPEN_ERRORS  OPEN_DURATION  CLOSE_COUNT ...
-                #   ls   {}   /mnt            0            0            0.0            0 ...
-                df = group_stats(df, ["MOUNT", "COMM", "TAGS"])
-            else:
-                # Statistics is aggregated by mount pig and tags. Eg if we have 4 ls commands.
-                # 2 with PID=2811828 and 2 with PID=2811867
-                #   COMM TAGS MOUNT      PID  OPEN_COUNT  OPEN_ERRORS  OPEN_DURATION  CLOSE_COUNT ...
-                #   ls   {}        2811828           0            0            0.0            0 ...
-                #   ls   {}        2811867           0            0            0.0            0 ...
-                df = group_stats(df, ["MOUNT", "PID", "TAGS"])
+            # Rows are already unique per key; this keeps the historical
+            # column order and sorting.
+            df = group_stats(df, group_fields)
             if anon_fields:
                 df = anonymize_stats(df, anon_fields)
         return df

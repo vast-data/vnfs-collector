@@ -40,7 +40,6 @@ BPF_HASH(starts, u32, struct start_t);
 
 // the key for the output summary
 struct info_t {
-	u32 pid;
 	u32 tgid;
 	u32 uid;
 	char comm[TASK_COMM_LEN];
@@ -52,7 +51,7 @@ struct stat_t {
 	u64 count;
 	u64 duration;
 	u32 errors;
-} __attribute__((packed));
+};
 
 struct stats_t {
 	// regular file operations
@@ -89,6 +88,8 @@ struct stats_t {
 #define COUNTS_MAX_ENTRIES 65536
 #endif
 BPF_HASH(counts, struct info_t, struct stats_t, COUNTS_MAX_ENTRIES);
+/* Never written: all-zero init value for new counts entries (too big for the BPF stack). */
+BPF_ARRAY(stats_zero, struct stats_t, 1);
 /* Index 0: number of failed counts inserts (map full) since last userspace read. */
 BPF_ARRAY(counts_drops, u64, 1);
 BPF_HASH(mnt_ns_hint, u64, u32);
@@ -230,7 +231,6 @@ static struct stats_t *get_stats(u64 *start_time, u64 *byte_count)
 		*byte_count = startp->count;
 
 	struct info_t info = {
-		.pid = pid,
 		.tgid = bpf_get_current_pid_tgid() >> 32,
 		.uid = bpf_get_current_uid_gid(),
 		.mnt_id = startp->mnt_id,
@@ -241,8 +241,11 @@ static struct stats_t *get_stats(u64 *start_time, u64 *byte_count)
 	// delete the start from the map, no need for it
 	starts.delete(&pid);
 
-	struct stats_t zero = {};
-	struct stats_t *statsp = counts.lookup_or_try_init(&info, &zero);
+	u32 zero_idx = 0;
+	struct stats_t *zero = stats_zero.lookup(&zero_idx);
+	if (!zero)
+		return NULL;
+	struct stats_t *statsp = counts.lookup_or_try_init(&info, zero);
 	if (!statsp) {
 		u32 drop_idx = 0;
 		u64 *drops = counts_drops.lookup(&drop_idx);
@@ -250,6 +253,14 @@ static struct stats_t *get_stats(u64 *start_time, u64 *byte_count)
 			__sync_fetch_and_add(drops, 1);
 	}
 	return statsp;
+}
+
+static __always_inline void stat_add(struct stat_t *s, u64 start, int failed)
+{
+	__sync_fetch_and_add(&s->count, 1);
+	if (failed)
+		__sync_fetch_and_add(&s->errors, 1);
+	__sync_fetch_and_add(&s->duration, bpf_ktime_get_ns() - start);
 }
 
 static struct start_t *get(void)
@@ -372,17 +383,11 @@ static int file_read_write_ret(struct pt_regs *ctx, int is_read)
 		return 0;
 
 	if (is_read) {
-		statsp->read.count++;
-		statsp->rbytes += count;
-		if (PT_REGS_RC(ctx) < 0)
-			statsp->read.errors++;
-		statsp->read.duration += bpf_ktime_get_ns() - start;
+		__sync_fetch_and_add(&statsp->rbytes, count);
+		stat_add(&statsp->read, start, PT_REGS_RC(ctx) < 0);
 	} else {
-		statsp->write.count++;
-		statsp->wbytes += count;
-		if (PT_REGS_RC(ctx) < 0)
-			statsp->write.errors++;
-		statsp->write.duration += bpf_ktime_get_ns() - start;
+		__sync_fetch_and_add(&statsp->wbytes, count);
+		stat_add(&statsp->write, start, PT_REGS_RC(ctx) < 0);
 	}
 
 	return 0;
@@ -438,10 +443,7 @@ int trace_nfs_file_open_ret(struct pt_regs *ctx)
 	if (!statsp)
 		return 0;
 
-	statsp->open.count++;
-	if (PT_REGS_RC(ctx))
-		statsp->open.errors++;
-	statsp->open.duration += bpf_ktime_get_ns() - start;
+	stat_add(&statsp->open, start, PT_REGS_RC(ctx) != 0);
 	return 0;
 }
 
@@ -464,10 +466,7 @@ int trace_nfs_getattr_ret(struct pt_regs *ctx)
 	if (!statsp)
 		return 0;
 
-	statsp->getattr.count++;
-	if (PT_REGS_RC(ctx))
-		statsp->getattr.errors++;
-	statsp->getattr.duration += bpf_ktime_get_ns() - start;
+	stat_add(&statsp->getattr, start, PT_REGS_RC(ctx) != 0);
 	return 0;
 }
 
@@ -489,10 +488,7 @@ int trace_nfs_setattr_ret(struct pt_regs *ctx)
 	if (!statsp)
 		return 0;
 
-	statsp->setattr.count++;
-	if (PT_REGS_RC(ctx))
-		statsp->setattr.errors++;
-	statsp->setattr.duration += bpf_ktime_get_ns() - start;
+	stat_add(&statsp->setattr, start, PT_REGS_RC(ctx) != 0);
 	return 0;
 }
 
@@ -512,10 +508,7 @@ int trace_nfs_file_flush_ret(struct pt_regs *ctx)
 	if (!statsp)
 		return 0;
 
-	statsp->flush.count++;
-	if (PT_REGS_RC(ctx))
-		statsp->flush.errors++;
-	statsp->flush.duration += bpf_ktime_get_ns() - start;
+	stat_add(&statsp->flush, start, PT_REGS_RC(ctx) != 0);
 	return 0;
 }
 
@@ -535,10 +528,7 @@ int trace_nfs_file_fsync_ret(struct pt_regs *ctx)
 	if (!statsp)
 		return 0;
 
-	statsp->fsync.count++;
-	if (PT_REGS_RC(ctx))
-		statsp->fsync.errors++;
-	statsp->fsync.duration += bpf_ktime_get_ns() - start;
+	stat_add(&statsp->fsync, start, PT_REGS_RC(ctx) != 0);
 	return 0;
 }
 
@@ -558,10 +548,7 @@ int trace_nfs_lock_ret(struct pt_regs *ctx)
 	if (!statsp)
 		return 0;
 
-	statsp->lock.count++;
-	if (PT_REGS_RC(ctx))
-		statsp->lock.errors++;
-	statsp->lock.duration += bpf_ktime_get_ns() - start;
+	stat_add(&statsp->lock, start, PT_REGS_RC(ctx) != 0);
 	return 0;
 }
 
@@ -594,10 +581,7 @@ int trace_nfs_file_mmap_ret(struct pt_regs *ctx)
 	if (!statsp)
 		return 0;
 
-	statsp->mmap.count++;
-	if (PT_REGS_RC(ctx))
-		statsp->mmap.errors++;
-	statsp->mmap.duration += bpf_ktime_get_ns() - start;
+	stat_add(&statsp->mmap, start, PT_REGS_RC(ctx) != 0);
 	return 0;
 }
 
@@ -617,10 +601,7 @@ int trace_nfs_file_release_ret(struct pt_regs *ctx)
 	if (!statsp)
 		return 0;
 
-	statsp->close.count++;
-	if (PT_REGS_RC(ctx))
-		statsp->close.errors++;
-	statsp->close.duration += bpf_ktime_get_ns() - start;
+	stat_add(&statsp->close, start, PT_REGS_RC(ctx) != 0);
 	return 0;
 }
 
@@ -640,10 +621,7 @@ int trace_nfs_readdir_ret(struct pt_regs *ctx)
 	if (!statsp)
 		return 0;
 
-	statsp->readdir.count++;
-	if (PT_REGS_RC(ctx))
-		statsp->readdir.errors++;
-	statsp->readdir.duration += bpf_ktime_get_ns() - start;
+	stat_add(&statsp->readdir, start, PT_REGS_RC(ctx) != 0);
 	return 0;
 }
 
@@ -665,10 +643,7 @@ int trace_nfs_create_ret(struct pt_regs *ctx)
 	if (!statsp)
 		return 0;
 
-	statsp->create.count++;
-	if (PT_REGS_RC(ctx))
-		statsp->create.errors++;
-	statsp->create.duration += bpf_ktime_get_ns() - start;
+	stat_add(&statsp->create, start, PT_REGS_RC(ctx) != 0);
 	return 0;
 }
 
@@ -685,10 +660,7 @@ int trace_nfs_link_ret(struct pt_regs *ctx)
 	if (!statsp)
 		return 0;
 
-	statsp->link.count++;
-	if (PT_REGS_RC(ctx))
-		statsp->link.errors++;
-	statsp->link.duration += bpf_ktime_get_ns() - start;
+	stat_add(&statsp->link, start, PT_REGS_RC(ctx) != 0);
 	return 0;
 }
 
@@ -704,10 +676,7 @@ int trace_nfs_unlink_ret(struct pt_regs *ctx)
 	if (!statsp)
 		return 0;
 
-	statsp->unlink.count++;
-	if (PT_REGS_RC(ctx))
-		statsp->unlink.errors++;
-	statsp->unlink.duration += bpf_ktime_get_ns() - start;
+	stat_add(&statsp->unlink, start, PT_REGS_RC(ctx) != 0);
 	return 0;
 }
 
@@ -729,10 +698,7 @@ int trace_nfs_symlink_ret(struct pt_regs *ctx)
 	if (!statsp)
 		return 0;
 
-	statsp->symlink.count++;
-	if (PT_REGS_RC(ctx))
-		statsp->symlink.errors++;
-	statsp->symlink.duration += bpf_ktime_get_ns() - start;
+	stat_add(&statsp->symlink, start, PT_REGS_RC(ctx) != 0);
 	return 0;
 }
 
@@ -749,10 +715,7 @@ int trace_nfs_lookup_ret(struct pt_regs *ctx)
 	if (!statsp)
 		return 0;
 
-	statsp->lookup.count++;
-	if (PT_REGS_RC(ctx) < 0)
-		statsp->lookup.errors++;
-	statsp->lookup.duration += bpf_ktime_get_ns() - start;
+	stat_add(&statsp->lookup, start, PT_REGS_RC(ctx) < 0);
 	return 0;
 }
 
@@ -775,10 +738,7 @@ int trace_nfs_rename_ret(struct pt_regs *ctx)
 	if (!statsp)
 		return 0;
 
-	statsp->rename.count++;
-	if (PT_REGS_RC(ctx))
-		statsp->rename.errors++;
-	statsp->rename.duration += bpf_ktime_get_ns() - start;
+	stat_add(&statsp->rename, start, PT_REGS_RC(ctx) != 0);
 	return 0;
 }
 
@@ -794,10 +754,7 @@ int trace_nfs_do_access_ret(struct pt_regs *ctx)
 	if (!statsp)
 		return 0;
 
-	statsp->access.count++;
-	if (PT_REGS_RC(ctx))
-		statsp->access.errors++;
-	statsp->access.duration += bpf_ktime_get_ns() - start;
+	stat_add(&statsp->access, start, PT_REGS_RC(ctx) != 0);
 	return 0;
 }
 
@@ -819,10 +776,7 @@ int trace_nfs_mkdir_ret(struct pt_regs *ctx)
 	if (!statsp)
 		return 0;
 
-	statsp->mkdir.count++;
-	if (PT_REGS_RC(ctx))
-		statsp->mkdir.errors++;
-	statsp->mkdir.duration += bpf_ktime_get_ns() - start;
+	stat_add(&statsp->mkdir, start, PT_REGS_RC(ctx) != 0);
 	return 0;
 }
 
@@ -838,10 +792,7 @@ int trace_nfs_rmdir_ret(struct pt_regs *ctx)
 	if (!statsp)
 		return 0;
 
-	statsp->rmdir.count++;
-	if (PT_REGS_RC(ctx))
-		statsp->rmdir.errors++;
-	statsp->rmdir.duration += bpf_ktime_get_ns() - start;
+	stat_add(&statsp->rmdir, start, PT_REGS_RC(ctx) != 0);
 	return 0;
 }
 
@@ -857,9 +808,6 @@ int trace_nfs_listxattrs_ret(struct pt_regs *ctx)
 	if (!statsp)
 		return 0;
 
-	statsp->listxattr.count++;
-	if (PT_REGS_RC(ctx))
-		statsp->listxattr.errors++;
-	statsp->listxattr.duration += bpf_ktime_get_ns() - start;
+	stat_add(&statsp->listxattr, start, PT_REGS_RC(ctx) != 0);
 	return 0;
 }

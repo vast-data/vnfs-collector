@@ -1,5 +1,27 @@
 # CHANGELOG
 
+## Version 1.9
+**Upgrade note:** Prometheus and OTEL sinks now omit zero-valued samples by
+default (`--omit-zero-samples`, default true).
+* cut busy-node CPU/memory: BPF counts key is tgid-only. MountsMap is keyed by mount
+  namespace, re-reads each namespace's mountinfo at most once per collection
+  pass and remembers unresolvable mounts for the rest of the pass; tagged execs
+  record only the mount namespace link (mountinfo is read once per new
+  namespace); collect_stats sums map entries straight into output rows
+* added `--normalize-comm` (default false): when enabled, collapses
+  `iou-wrk-<pid>` / `iou-sqp-<pid>` COMMs for all sinks (reduces series/row
+  cardinality; especially useful for Prometheus labels)
+* added `--omit-zero-samples` (default true) on the Prometheus and OTEL
+  drivers: zero-value samples are omitted. The OTEL driver now uses observable
+  gauges, so each export carries only the latest batch (label sets missing from
+  it are no longer re-exported with their last value)
+* added `--export-metrics`: optional STATKEYS allowlist so only selected
+  metrics are exported (unset = all metrics, upgrade-compatible)
+* Prometheus sink builds one gauge family per metric instead of one family
+  per sample
+* VDB sink no longer prints vastdb's `INFO ... VAST version` line on every
+  insert (vastdb INFO logs are shown only with `--debug`)
+
 ## Version 1.8
 * raised default BPF `counts` map size to 65536 and added `--counts-map-size`
   so busy nodes can avoid ENOSPC.

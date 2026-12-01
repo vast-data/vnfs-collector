@@ -12,6 +12,12 @@ import pandas as pd
 
 ROOT = Path(__file__).parent.resolve()
 
+# Privileged NFS/BPF and load baselines live under tests/e2e and are excluded
+# from the default suite (CI: `pytest tests/`). Run them explicitly with the
+# venv interpreter (sudo python3 skips the venv) and a quoted marker expr:
+#   sudo VNFS_E2E=1 venv/bin/pytest tests/e2e -m "e2e or load" -v -s
+collect_ignore = ["e2e"]
+
 spec = importlib.util.spec_from_file_location("bcc", ROOT / "mock_bcc.py")
 
 module = importlib.util.module_from_spec(spec)
@@ -25,7 +31,12 @@ def pytest_configure(config):
     config.addinivalue_line(
         "markers",
         "e2e: privileged end-to-end tests (real BPF + loopback NFS); "
-        "skipped unless VNFS_E2E=1",
+        "see tests/e2e/",
+    )
+    config.addinivalue_line(
+        "markers",
+        "load: privileged multi-mount load / resource baseline tests; "
+        "see tests/e2e/",
     )
 
 

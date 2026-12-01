@@ -2,8 +2,11 @@
 # Copyright (c) 2026 Vast Data Ltd.
 
 import argparse
+from functools import partial
+from threading import Lock
 
 from opentelemetry import metrics
+from opentelemetry.metrics import Observation
 from opentelemetry.exporter.otlp.proto.grpc.metric_exporter import OTLPMetricExporter
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.metrics.export import PeriodicExportingMetricReader
@@ -11,6 +14,7 @@ from opentelemetry.sdk.resources import Resource
 
 from vnfs_collector.drivers.base import DriverBase
 from vnfs_collector.nfsops import STATKEYS
+from vnfs_collector.utils import maybe_bool_parse
 
 
 class OtelDriver(DriverBase):
@@ -27,6 +31,10 @@ class OtelDriver(DriverBase):
         "--otel-insecure", action="store_true", default=True,
         help="Use insecure connection to the collector."
     )
+    parser.add_argument(
+        "--omit-zero-samples", type=maybe_bool_parse, default=True,
+        help="Omit zero-valued OTEL samples."
+    )
 
     def __str__(self):
         return (
@@ -40,6 +48,10 @@ class OtelDriver(DriverBase):
         self.otel_collector_host = args.otel_collector_host
         self.otel_collector_port = args.otel_collector_port
         self.otel_insecure = args.otel_insecure
+        self.omit_zero_samples = args.omit_zero_samples
+        self.lock = Lock()
+        # attribute key -> (attributes, {stat_key: value}) from the latest batch
+        self.latest_sample = {}
 
         endpoint = f"{self.otel_collector_host}:{self.otel_collector_port}"
         export_interval_millis = self.common_args.interval * self.common_args.sink_batch_size * 1000
@@ -59,14 +71,34 @@ class OtelDriver(DriverBase):
         self.logger.info(f"{self} has been initialized.")
 
     def _setup_gauges(self):
-        """Create gauges for each stat key."""
+        """Create observable gauges for each stat key.
+
+        Observable (asynchronous) gauges only export what the callback yields
+        on each collection. A synchronous gauge would keep re-exporting the
+        last value set for an attribute set, so omitted zeros would show up as
+        the previous non-zero value.
+        """
         self.gauges = {}
         for stat_key, description in STATKEYS.items():
-            gauge = self.meter.create_gauge(
+            gauge = self.meter.create_observable_gauge(
                 name=f"vnfs_{stat_key.lower()}",
+                callbacks=[partial(self._observe, stat_key)],
                 description=description,
             )
             self.gauges[stat_key] = gauge
+
+    def _observe(self, stat_key, options=None):
+        with self.lock:
+            snapshot = self.latest_sample
+        observations = []
+        for attributes, values in snapshot.values():
+            value = values.get(stat_key)
+            if value is None:
+                continue
+            if self.omit_zero_samples and value == 0:
+                continue
+            observations.append(Observation(value, attributes))
+        return observations
 
     async def teardown(self):
         if hasattr(self, "provider"):
@@ -74,6 +106,9 @@ class OtelDriver(DriverBase):
             self.provider.shutdown()
 
     async def store_samples(self, samples: list):
+        # Later rows overwrite earlier ones per attribute set, matching the
+        # value the synchronous gauges used to export.
+        snapshot = {}
         for data in samples:
             for _, entry in data.iterrows():
                 attributes = {
@@ -90,5 +125,13 @@ class OtelDriver(DriverBase):
                         except:
                             attributes[env.lower()] = ""
 
-                for stat_key, gauge in self.gauges.items():
-                    gauge.set(entry[stat_key], attributes)
+                attr_key = tuple(sorted(attributes.items()))
+                if attr_key not in snapshot:
+                    snapshot[attr_key] = (attributes, {})
+                values = snapshot[attr_key][1]
+                for stat_key in self.gauges:
+                    if stat_key in entry:
+                        values[stat_key] = entry[stat_key]
+
+        with self.lock:
+            self.latest_sample = snapshot

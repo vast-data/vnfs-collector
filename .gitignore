@@ -93,3 +93,6 @@ venv.bak/
 # vscode
 .vscode/
 /.lh/.lhignore
+
+# Load-test result dumps (machine-local; do not commit)
+tests/e2e/results/*.json
