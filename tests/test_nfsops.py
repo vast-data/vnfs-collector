@@ -555,9 +555,13 @@ def test_anonymize_valid_fields(data):
 
 
 def _make_stats_collector(batch_ops, counts_map_size=None):
+    from vnfs_collector.nfsops import GROUP_FIELDS, resolve_group_fields
+
     collector = StatsCollector.__new__(StatsCollector)
     collector.batch_ops = batch_ops
     collector.counts_map_size = counts_map_size
+    collector.group_fields = resolve_group_fields()
+    collector.key_mask = tuple(f in collector.group_fields for f in GROUP_FIELDS)
     return collector
 
 

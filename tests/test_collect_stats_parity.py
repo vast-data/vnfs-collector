@@ -108,8 +108,9 @@ def _row_1_8(k, v, interval):
     return row
 
 
-def _reference_1_8(entries, interval, squash_pid, filter_tags, filter_condition,
-                   anon_fields, normalize, export):
+def _reference_1_8(entries, interval, filter_tags, filter_condition,
+                   anon_fields, normalize, export,
+                   squash_fields=None):
     rows = []
     for k, v in entries:
         row = _row_1_8(k, v, interval)
@@ -121,7 +122,10 @@ def _reference_1_8(entries, interval, squash_pid, filter_tags, filter_condition,
         return df
     if filter_condition:
         df = filter_stats(df, filter_tags=filter_tags, filter_condition=filter_condition)
-    df = group_stats(df, ["MOUNT", "COMM", "TAGS"] if squash_pid else ["MOUNT", "PID", "TAGS"])
+    squashed = set(squash_fields or ())
+    group_fields = [f for f in ["MOUNT", "PID", "COMM", "TAGS", "UID", "REMOTE_PATH"]
+                    if f not in squashed]
+    df = group_stats(df, group_fields)
     if anon_fields:
         df = anonymize_stats(df, anon_fields)
     if export:
@@ -151,11 +155,15 @@ class _EnvMap:
         return _tags_for(pid)
 
 
-def _collector(entries):
+def _collector(entries, squash_fields=None):
+    from vnfs_collector.nfsops import GROUP_FIELDS, resolve_group_fields
+
     c = StatsCollector.__new__(StatsCollector)
     c._args = argparse.Namespace(envs=["JOB"])
     c.hostname = "host"
     c.counts_map_size = 65536
+    c.group_fields = resolve_group_fields(squash_fields=squash_fields)
+    c.key_mask = tuple(f in c.group_fields for f in GROUP_FIELDS)
     c.pid_env_map = _EnvMap()
     c.mounts_map = _Mounts()
     c.b = MagicMock()
@@ -175,28 +183,33 @@ def _assert_same(expected, actual):
 
 
 @pytest.mark.parametrize(
-    "squash_pid, normalize, export, filter_spec, anon_fields",
+    "squash_fields, normalize, export, filter_spec, anon_fields",
     list(product(
-        [True, False],
+        [["PID"], None],
         [False, True],
         [None, ["READ_BYTES", "WRITE_COUNT", "OPEN_DURATION"]],
         [(["JOB"], None), (["JOB"], "any"), (["NOPE"], "all")],
         [None, ["UID", "COMM"]],
     )),
 )
-def test_matches_1_8_algorithm(squash_pid, normalize, export, filter_spec, anon_fields):
-    rnd = random.Random(hash((squash_pid, normalize, bool(export), filter_spec[1], bool(anon_fields))))
+def test_matches_1_8_algorithm(squash_fields, normalize, export, filter_spec, anon_fields):
+    rnd = random.Random(hash((tuple(squash_fields or ()), normalize, bool(export), filter_spec[1], bool(anon_fields))))
     entries = _entries(rnd, 600)
     filter_tags, filter_condition = filter_spec
     kwargs = dict(
-        squash_pid=squash_pid,
+        squash_fields=squash_fields,
         filter_tags=filter_tags,
         filter_condition=filter_condition,
         anon_fields=anon_fields,
     )
 
-    actual = _collector(entries).collect_stats(
-        10, normalize_comm_names=normalize, export_metrics=export, **kwargs
+    actual = _collector(entries, squash_fields=squash_fields).collect_stats(
+        10,
+        filter_tags=filter_tags,
+        filter_condition=filter_condition,
+        anon_fields=anon_fields,
+        normalize_comm_names=normalize,
+        export_metrics=export,
     )
     expected = _reference_1_8(entries, 10, normalize=normalize, export=export, **kwargs)
     _assert_same(expected, actual)
@@ -212,7 +225,7 @@ def test_non_key_columns_keep_last_seen_value():
         (_key(7, 0, b"sh", 51, 60), _value(rnd)),
         (_key(7, 1000, b"python3", 51, 60), _value(rnd)),
     ]
-    df = _collector(entries).collect_stats(10, squash_pid=False)
+    df = _collector(entries, squash_fields=["UID", "COMM"]).collect_stats(10)
     assert len(df) == 1
     assert df.iloc[0].UID == 1000
     assert df.iloc[0].COMM == "python3"
@@ -221,10 +234,133 @@ def test_non_key_columns_keep_last_seen_value():
         (_key(4, 0, b"sh", 51, 60), _value(rnd)),
         (_key(8, 1000, b"sh", 51, 60), _value(rnd)),
     ]
-    df = _collector(entries).collect_stats(10, squash_pid=True)
+    df = _collector(entries, squash_fields=["PID", "UID"]).collect_stats(10)
     assert len(df) == 1
     assert df.iloc[0].PID == 8
     assert df.iloc[0].UID == 1000
+
+
+def test_squash_uid_grouping():
+    rnd = random.Random(42)
+    v1, v2 = _value(rnd), _value(rnd)
+    # Same MOUNT, COMM, TAGS, REMOTE_PATH, different UIDs (4 and 8 have same tags)
+    entries = [
+        (_key(4, 0, b"sh", 51, 60), v1),
+        (_key(8, 1000, b"sh", 51, 60), v2),
+    ]
+    # Default (only PID squashed): separate rows per UID
+    df_default = _collector(entries, squash_fields=["PID"]).collect_stats(10)
+    assert len(df_default) == 2
+    assert set(df_default["UID"]) == {0, 1000}
+
+    # squash_fields=["PID", "UID"]: squashed into one row with summed stats
+    df_squashed = _collector(entries, squash_fields=["PID", "UID"]).collect_stats(10)
+    assert len(df_squashed) == 1
+    assert df_squashed.iloc[0].READ_BYTES == v1.rbytes + v2.rbytes
+
+
+def test_squash_remotepath_grouping():
+    rnd = random.Random(43)
+    v1, v2 = _value(rnd), _value(rnd)
+    # Same MOUNT (/mnt), COMM, TAGS, UID, different REMOTE_PATH
+    entries = [
+        (_key(4, 1000, b"sh", 101, 201), v1),
+        (_key(8, 1000, b"sh", 102, 202), v2),
+    ]
+
+    class _SameMountDifferentRemote(_Mounts):
+        def get_mountpoint(self, mnt_id, sbdev, pid="self"):
+            if (mnt_id, sbdev) == (101, 201):
+                return MountInfo("/mnt", "srv:/view1")
+            return MountInfo("/mnt", "srv:/view2")
+
+    c1 = _collector(entries, squash_fields=["PID"])
+    c1.mounts_map = _SameMountDifferentRemote()
+    # Default (only PID squashed): separate rows per REMOTE_PATH
+    df_default = c1.collect_stats(10)
+    assert len(df_default) == 2
+    assert set(df_default["REMOTE_PATH"]) == {"/view1", "/view2"}
+
+    c2 = _collector(entries, squash_fields=["PID", "REMOTE_PATH"])
+    c2.mounts_map = _SameMountDifferentRemote()
+    # squash_fields=["PID", "REMOTE_PATH"]: squashed into one row with summed stats
+    df_squashed = c2.collect_stats(10)
+    assert len(df_squashed) == 1
+    assert df_squashed.iloc[0].READ_BYTES == v1.rbytes + v2.rbytes
+
+
+@pytest.mark.parametrize(
+    "squash_fields",
+    [
+        None,
+        ["PID"],
+        ["UID"],
+        ["PID", "UID"],
+        ["REMOTE_PATH"],
+        ["PID", "REMOTE_PATH"],
+        ["COMM"],
+        ["PID", "COMM"],
+        ["MOUNT"],
+        ["PID", "MOUNT"],
+        ["TAGS"],
+        ["PID", "TAGS"],
+        ["UID", "REMOTE_PATH"],
+        ["PID", "UID", "REMOTE_PATH"],
+        ["MOUNT", "COMM", "TAGS", "UID", "REMOTE_PATH"],
+        ["MOUNT", "PID", "COMM", "TAGS", "UID", "REMOTE_PATH"],
+    ],
+)
+def test_squash_fields_parity(squash_fields):
+    rnd = random.Random(repr(squash_fields))
+    entries = _entries(rnd, 300)
+    actual = _collector(entries, squash_fields=squash_fields).collect_stats(
+        10, filter_tags=["JOB"], filter_condition=None, anon_fields=None
+    )
+    expected = _reference_1_8(
+        entries, 10, filter_tags=["JOB"], filter_condition=None,
+        anon_fields=None, normalize=False, export=None, squash_fields=squash_fields,
+    )
+    _assert_same(expected, actual)
+
+
+def test_pid_mode_groups_by_comm():
+    # Same tgid, two different COMMs (e.g. exec): PID mode keeps them apart.
+    rnd = random.Random(8)
+    entries = [
+        (_key(7, 0, b"sh", 51, 60), _value(rnd)),
+        (_key(7, 0, b"python3", 51, 60), _value(rnd)),
+    ]
+    df = _collector(entries).collect_stats(10)
+    assert len(df) == 2
+    assert set(df["COMM"]) == {"sh", "python3"}
+
+    df = _collector(entries, squash_fields=["COMM"]).collect_stats(10)
+    assert len(df) == 1
+
+
+def test_squash_all_group_fields_yields_single_row():
+    rnd = random.Random(9)
+    v1, v2 = _value(rnd), _value(rnd)
+    entries = [
+        (_key(4, 0, b"sh", 51, 60), v1),
+        (_key(8, 1000, b"python3", 52, 61), v2),
+    ]
+    df = _collector(
+        entries,
+        squash_fields=["MOUNT", "PID", "COMM", "TAGS", "UID", "REMOTE_PATH"],
+    ).collect_stats(10)
+    assert len(df) == 1
+    assert df.iloc[0].READ_BYTES == v1.rbytes + v2.rbytes
+
+
+def test_resolve_group_fields():
+    from vnfs_collector.nfsops import GROUP_FIELDS, resolve_group_fields
+
+    assert resolve_group_fields(squash_fields=["PID"]) == ["MOUNT", "COMM", "TAGS", "UID", "REMOTE_PATH"]
+    assert resolve_group_fields() == list(GROUP_FIELDS)
+    assert resolve_group_fields(squash_fields=["PID", "UID"]) == ["MOUNT", "COMM", "TAGS", "REMOTE_PATH"]
+    with pytest.raises(ValueError):
+        resolve_group_fields(squash_fields=["HOSTNAME"])
 
 
 def test_resolves_tags_once_per_tgid_and_mount_once_per_key():
@@ -270,13 +406,16 @@ def test_squash_pass_memory_scales_with_output_rows_not_map_entries():
     rnd = random.Random(5)
     n = 8000
     entries = _entries(rnd, n, tgids=range(100000, 100000 + n))
-    kwargs = dict(squash_pid=True, filter_tags=["JOB"], filter_condition=None,
+    kwargs = dict(squash_fields=["PID"], filter_tags=["JOB"], filter_condition=None,
                   anon_fields=None, normalize=False, export=None)
 
     expected, ref_peak = _peak(lambda: _reference_1_8(entries, 10, **kwargs))
-    c = _collector(entries)
-    actual, new_peak = _peak(lambda: c.collect_stats(10, squash_pid=True))
+    c = _collector(entries, squash_fields=["PID"])
+    actual, new_peak = _peak(lambda: c.collect_stats(10))
 
     _assert_same(expected, actual)
-    assert len(actual) < 100
+    # Output is bounded by the group key space, not by the 8000 map entries:
+    # (mount, remote_path) 3 x COMM 6 x TAGS 4 x UID 3 = 216 rows with the
+    # default key (MOUNT, COMM, TAGS, UID, REMOTE_PATH).
+    assert len(actual) <= 3 * 6 * 4 * 3
     assert new_peak * 3 < ref_peak, (new_peak, ref_peak)
