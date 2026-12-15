@@ -1,5 +1,14 @@
 # CHANGELOG
 
+## Version 1.10
+* added `--squash-fields` (any of `MOUNT`, `PID`, `COMM`, `TAGS`, `UID`, `REMOTE_PATH`; default `PID`)
+  to remove fields from the stats grouping key.
+* `--squash-pid` is deprecated and ignored - use `--squash-fields` instead.
+* The default stats grouping includes: `["MOUNT", "COMM", "TAGS", "UID", "REMOTE_PATH"]`
+
+**Upgrade note:** Stats are now grouped by `UID` and `REMOTE_PATH` by default.
+To restore the previous default aggregation use `--squash-fields PID,UID,REMOTE_PATH`.
+
 ## Version 1.9
 **Upgrade note:** Prometheus and OTEL sinks now omit zero-valued samples by
 default (`--omit-zero-samples`, default true).

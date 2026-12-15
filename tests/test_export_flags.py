@@ -38,12 +38,16 @@ class _Key:
         self.sbdev = sbdev
 
 
-def _collector_with_drain(entries):
+def _collector_with_drain(entries, squash_fields=("PID",)):
+    from vnfs_collector.nfsops import GROUP_FIELDS, resolve_group_fields
+
     collector = StatsCollector.__new__(StatsCollector)
     collector.batch_ops = True
     collector.counts_map_size = 64
     collector.hostname = "host"
     collector._args = argparse.Namespace(envs=["JOB"])
+    collector.group_fields = resolve_group_fields(squash_fields=squash_fields)
+    collector.key_mask = tuple(f in collector.group_fields for f in GROUP_FIELDS)
     collector.pid_env_map = MagicMock()
     collector.pid_env_map.get.return_value = {"JOB": "1"}
     collector.mounts_map = MagicMock()
@@ -127,7 +131,7 @@ def test_collect_stats_preserves_raw_comm_by_default():
     collector = _collector_with_drain(entries)
     collector._value_to_stat_dict = MagicMock(side_effect=lambda v: v)
 
-    df = collector.collect_stats(interval=1, squash_pid=True, normalize_comm_names=False)
+    df = collector.collect_stats(interval=1, normalize_comm_names=False)
     assert set(df.COMM) == {"iou-wrk-111", "iou-wrk-222"}
 
 
@@ -140,7 +144,7 @@ def test_collect_stats_normalize_comm_collapses_iou():
     collector = _collector_with_drain(entries)
     collector._value_to_stat_dict = MagicMock(side_effect=lambda v: v)
 
-    df = collector.collect_stats(interval=1, squash_pid=True, normalize_comm_names=True)
+    df = collector.collect_stats(interval=1, normalize_comm_names=True)
     assert set(df.COMM) == {"iou-wrk", "bash"}
     iou = df[df.COMM == "iou-wrk"].iloc[0]
     assert iou.READ_COUNT == 5
@@ -156,7 +160,6 @@ def test_collect_stats_export_metrics_allowlist():
 
     df = collector.collect_stats(
         interval=1,
-        squash_pid=True,
         export_metrics=["READ_BYTES", "WRITE_BYTES"],
     )
     assert "READ_BYTES" in df.columns
@@ -170,10 +173,10 @@ def test_collect_stats_aggregates_same_tgid_mnt_comm():
         (_Key(1, 1000, "bash", mnt_id=1), _stat_dict(READ_COUNT=2)),
         (_Key(1, 1000, "bash", mnt_id=1), _stat_dict(READ_COUNT=3)),
     ]
-    collector = _collector_with_drain(entries)
+    collector = _collector_with_drain(entries, squash_fields=())
     collector._value_to_stat_dict = MagicMock(side_effect=lambda v: v)
 
-    df = collector.collect_stats(interval=1, squash_pid=False)
+    df = collector.collect_stats(interval=1)
     assert len(df) == 1
     assert df.iloc[0].READ_COUNT == 5
     assert collector.mounts_map.get_mountpoint.call_count == 1
@@ -203,7 +206,6 @@ async def test_flag_combinations_collect_and_prometheus(normalize, omit_zero, ex
 
     df = collector.collect_stats(
         interval=1,
-        squash_pid=True,
         normalize_comm_names=normalize,
         export_metrics=export,
     )

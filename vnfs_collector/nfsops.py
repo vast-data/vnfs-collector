@@ -17,6 +17,7 @@ import time
 
 import numpy
 import socket
+from itertools import compress
 from typing import Optional
 from threading import Thread
 from datetime import datetime
@@ -149,6 +150,20 @@ def resolve_export_metrics(names: Optional[list]) -> Optional[list]:
     return resolved
 
 
+# Attribute fields a stats row can be grouped by, in output order. Fields listed
+# in squash_fields are removed from the group key.
+GROUP_FIELDS = ("MOUNT", "PID", "COMM", "TAGS", "UID", "REMOTE_PATH")
+
+
+def resolve_group_fields(squash_fields=None):
+    """Return the group key fields: GROUP_FIELDS minus squashed fields."""
+    squashed = set(squash_fields or ())
+    unknown = squashed.difference(GROUP_FIELDS)
+    if unknown:
+        raise ValueError(f"Unknown squash fields: {', '.join(sorted(unknown))}")
+    return [f for f in GROUP_FIELDS if f not in squashed]
+
+
 def group_stats(data: pd.DataFrame, group_fields: list):
     """
     Group dataframe by provided group fields.
@@ -186,6 +201,9 @@ def group_stats(data: pd.DataFrame, group_fields: list):
             if col not in STATKEYS and col not in group_fields
         }
     )
+    if not group_fields:
+        # Everything squashed: a single row. groupby() needs at least one key.
+        return data.assign(_ALL=0).groupby("_ALL").agg(agg_funcs).reset_index(drop=True)
     # Aggregate DataFrame
     return data.groupby(group_fields).agg(agg_funcs).reset_index()
 
@@ -610,6 +628,10 @@ class StatsCollector(MutableEnvsMixin):
         self.track_lookup_access = track_lookup_access
         self.hostname = os.getenv("HOSTNAME", socket.gethostname())
         self.counts_map_size = getattr(_args, "counts_map_size", None)
+        self.group_fields = resolve_group_fields(
+            squash_fields=getattr(_args, "squash_fields", None),
+        )
+        self.key_mask = tuple(f in self.group_fields for f in GROUP_FIELDS)
         # check whether hash table batch ops is supported
         try:
             self.batch_ops = True if BPF.kernel_struct_has_field(b'bpf_map_ops',
@@ -815,7 +837,6 @@ class StatsCollector(MutableEnvsMixin):
     def collect_stats(
         self,
         interval,
-        squash_pid=False,
         filter_tags=None,
         filter_condition=None,
         anon_fields=None,
@@ -837,19 +858,8 @@ class StatsCollector(MutableEnvsMixin):
                 max_entries,
             )
 
-        if squash_pid:
-            # aggregation by command, tags and mount.
-            # Pid will be squashed eg, if we have the same command but different pids
-            #   COMM TAGS MOUNT  OPEN_COUNT  OPEN_ERRORS  OPEN_DURATION  CLOSE_COUNT ...
-            #   ls   {}   /mnt            0            0            0.0            0 ...
-            group_fields = ["MOUNT", "COMM", "TAGS"]
-        else:
-            # Statistics is aggregated by mount pid and tags. Eg if we have 4 ls commands.
-            # 2 with PID=2811828 and 2 with PID=2811867
-            #   COMM TAGS MOUNT      PID  OPEN_COUNT  OPEN_ERRORS  OPEN_DURATION  CLOSE_COUNT ...
-            #   ls   {}        2811828           0            0            0.0            0 ...
-            #   ls   {}        2811867           0            0            0.0            0 ...
-            group_fields = ["MOUNT", "PID", "TAGS"]
+        group_fields = self.group_fields
+        key_mask = self.key_mask
 
         # Sum map entries straight into one row per final group key so memory
         # scales with output rows, not map entries. Non-key columns keep the
@@ -879,7 +889,8 @@ class StatsCollector(MutableEnvsMixin):
             else:
                 mount = remote_path = ""
 
-            row_key = (mount, comm if squash_pid else tgid, tags)
+            # Same field order as GROUP_FIELDS; key_mask drops squashed fields.
+            row_key = tuple(compress((mount, tgid, comm, tags, k.uid, remote_path), key_mask))
             stats = self._value_to_stat_dict(v)
             row = rows.get(row_key)
             if row is None:
@@ -901,9 +912,13 @@ class StatsCollector(MutableEnvsMixin):
             for name, val in stats.items():
                 if keep_metrics is None or name in keep_metrics:
                     row[name] += val
+            # Non-key columns (including any squashed identity field) keep the
+            # last-seen value, as group_stats does.
             row["PID"] = tgid
             row["UID"] = k.uid
             row["COMM"] = comm
+            row["MOUNT"] = mount
+            row["TAGS"] = tags
             row["REMOTE_PATH"] = remote_path
         del drained, tgid_tags, mount_cache
 

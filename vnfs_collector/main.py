@@ -35,6 +35,7 @@ from vnfs_collector.nfsops import (
     EnvTracer,
     MaintenanceScheduler,
     resolve_export_metrics,
+    GROUP_FIELDS,
     STATKEYS,
     logger,
 )
@@ -169,8 +170,14 @@ conf_parser.add_argument(
     help="Dump BPF program text and exit."
 )
 conf_parser.add_argument(
-    "--squash-pid", type=maybe_bool_parse, default=True,
-    help="Squash PIDs during statistics aggregation. This will group statistics by command, mount, and tags."
+    "--squash-pid", default=None,
+    help="Deprecated and ignored - use --squash-fields instead."
+)
+conf_parser.add_argument(
+    "--squash-fields", type=maybe_list_parse, default=["PID"],
+    help="Comma separated list of fields to exclude from statistics grouping. "
+         "Allowed: MOUNT, PID, COMM, TAGS, UID, REMOTE_PATH. Default: PID "
+         "(pass empty string or [] to squash no fields)."
 )
 conf_parser.add_argument(
     "--tag-filter", type=str, choices=("all", "any"), default=None,
@@ -277,6 +284,15 @@ async def _exec():
         if invalid_fields:
             conf_parser.error(f"Invalid anonymized fields specified: {', '.join(invalid_fields)}")
 
+    if args.squash_pid is not None:
+        logger.warning("--squash-pid is deprecated and ignored; use --squash-fields instead.")
+
+    args.squash_fields = [f for f in (args.squash_fields or []) if f]
+    if args.squash_fields:
+        invalid_fields = set(args.squash_fields).difference(GROUP_FIELDS)
+        if invalid_fields:
+            conf_parser.error(f"Invalid squash fields specified: {', '.join(sorted(invalid_fields))}")
+
     if args.export_metrics:
         try:
             args.export_metrics = resolve_export_metrics(args.export_metrics)
@@ -299,7 +315,7 @@ async def _exec():
         ("vaccum", args.vaccum),
         ("envs", args.envs),
         ("ebpf", args.ebpf),
-        ("squash-pid", args.squash_pid),
+        ("squash-fields", args.squash_fields),
         ("tag-filter", args.tag_filter),
         ("anon-fields", args.anon_fields),
         ("config", args.cfg),
@@ -431,7 +447,6 @@ async def _exec():
 
         data = collector.collect_stats(
             interval=args.interval,
-            squash_pid=args.squash_pid,
             filter_tags=args.envs,
             filter_condition=args.tag_filter,
             anon_fields=args.anon_fields,

@@ -7,6 +7,30 @@ from vnfs_collector.main import _exec
 
 ROOT = Path(__file__).parent.resolve()
 
+
+def test_squash_fields_cli_and_yaml_config():
+    from vnfs_collector.main import conf_parser
+    from vnfs_collector.utils import parse_args_options_from_namespace
+
+    defaults, _ = conf_parser.parse_known_args([])
+    assert defaults.squash_fields == ["PID"]
+    assert defaults.squash_pid is None
+
+    cli_args, _ = conf_parser.parse_known_args(
+        ["--squash-fields", "UID,REMOTE_PATH"]
+    )
+    assert cli_args.squash_fields == ["UID", "REMOTE_PATH"]
+
+    empty_cli, _ = conf_parser.parse_known_args(["--squash-fields", ""])
+    assert [f for f in empty_cli.squash_fields if f] == []
+
+    yaml_args = parse_args_options_from_namespace(
+        namespace={"squash_fields": ["UID", "REMOTE_PATH"]},
+        parser=conf_parser,
+    )
+    assert yaml_args.squash_fields == ["UID", "REMOTE_PATH"]
+    assert yaml_args.squash_pid is None
+
 mock_schema = pa.schema(
     [
         ("ENV_VAR_1", pa.string()),
@@ -38,6 +62,13 @@ class TestMainSuite:
         out, err = capfd.readouterr()
         assert "--counts-map-size must be >= 1" in err
 
+    async def test_squash_fields_must_be_known(self, capfd, cli_factory):
+        cli_factory("-d=screen --squash-fields=UID,BOGUS")
+        with pytest.raises(SystemExit):
+            await _exec()
+        out, err = capfd.readouterr()
+        assert "Invalid squash fields specified: BOGUS" in err
+
     async def test_counts_map_size_injected_into_ebpf_text(self, capfd, cli_factory):
         """--counts-map-size must reach the BPF C text (no real bcc / NFS)."""
         map_size = 32
@@ -60,6 +91,7 @@ class TestMainSuite:
             ("-d=screen", None),
             ("-d=screen --counts-map-size=131072", None),
             ("-d=screen --table-format", None),
+            ("-d=screen --squash-fields=UID,COMM,MOUNT", None),
             (
                 f"-d=screen -d=file --samples-path={ROOT} --max-backups=5 --max-size-mb=200",
                 "is directory",

@@ -316,6 +316,35 @@ file:
   samples_path: /opt/vnfs-collector/vnfs-collector.log
 ```
 
+#### Stats Grouping
+
+Statistics rows are grouped by the key `MOUNT`, `PID`, `COMM`, `TAGS`, `UID`, `REMOTE_PATH`.
+Fields are removed from that key by:
+
+- **`--squash-fields`** (default: `PID`): comma-separated list of any of `MOUNT`, `PID`, `COMM`, `TAGS`, `UID`, `REMOTE_PATH` to remove from the key. Pass an empty value (`--squash-fields ""` or YAML `squash_fields: []`) to keep all fields including `PID`.
+- **`--squash-pid`**: **deprecated and ignored** — use `--squash-fields` instead.
+
+A squashed field is still reported, but holds the last-seen value of the merged rows.
+
+With the default (`--squash-fields PID`) the key is `MOUNT`, `COMM`, `TAGS`, `UID`, `REMOTE_PATH`. With `--squash-fields ""` it is `MOUNT`, `PID`, `COMM`, `TAGS`, `UID`, `REMOTE_PATH`.
+
+Example (one row per mount, command, and tags, across all PIDs, users, and remote paths):
+
+```bash
+vnfs-collector -d prometheus --squash-fields PID,UID,REMOTE_PATH
+```
+
+YAML:
+
+```yaml
+squash_fields:
+  - PID
+  - UID
+  - REMOTE_PATH
+```
+
+The Prometheus driver always squashes `PID`, since its series labels have no PID.
+
 #### File Driver
 The file driver stores collected statistics in a local file. It provides the following configuration options:
 

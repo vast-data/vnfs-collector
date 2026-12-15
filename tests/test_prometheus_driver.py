@@ -169,3 +169,50 @@ async def test_store_empty_batch_clears_stale_data(data):
 
     # Stale data should be cleared
     assert driver.latest_sample is None
+
+
+@pytest.mark.asyncio
+@patch("prometheus_client.start_http_server", MagicMock())
+@patch("prometheus_client.REGISTRY.unregister", MagicMock())
+async def test_store_samples_squash_fields(data):
+    import pandas as pd
+
+    row1 = data.iloc[0].copy()
+    row2 = data.iloc[0].copy()
+    row2["UID"] = row1["UID"] + 1
+    row3 = data.iloc[0].copy()
+    row3["REMOTE_PATH"] = "/other_view"
+    df = pd.DataFrame([row1, row2, row3])
+
+    # Default (squash_fields=None): all 3 rows kept separate
+    driver_default = PrometheusDriver(
+        common_args=argparse.Namespace(envs=["JOB"], squash_fields=None)
+    )
+    await driver_default.setup()
+    await driver_default.store_samples([df])
+    assert len(driver_default.latest_sample) == 3
+
+    # squash_fields=["UID"]: row1 and row2 merge, row3 stays separate
+    driver_uid = PrometheusDriver(
+        common_args=argparse.Namespace(envs=["JOB"], squash_fields=["UID"])
+    )
+    await driver_uid.setup()
+    await driver_uid.store_samples([df])
+    assert len(driver_uid.latest_sample) == 2
+
+    # squash_fields=["REMOTE_PATH"]: row1 and row3 merge, row2 stays separate
+    driver_rp = PrometheusDriver(
+        common_args=argparse.Namespace(envs=["JOB"], squash_fields=["REMOTE_PATH"])
+    )
+    await driver_rp.setup()
+    await driver_rp.store_samples([df])
+    assert len(driver_rp.latest_sample) == 2
+
+    # Both squashed: all 3 rows merge into 1
+    driver_both = PrometheusDriver(
+        common_args=argparse.Namespace(envs=["JOB"], squash_fields=["UID", "REMOTE_PATH"])
+    )
+    await driver_both.setup()
+    await driver_both.store_samples([df])
+    assert len(driver_both.latest_sample) == 1
+

@@ -16,7 +16,7 @@ except:
 from prometheus_client.core import GaugeMetricFamily
 
 from vnfs_collector.drivers.base import DriverBase
-from vnfs_collector.nfsops import STATKEYS, group_stats
+from vnfs_collector.nfsops import STATKEYS, group_stats, resolve_group_fields
 from vnfs_collector.utils import maybe_bool_parse
 
 
@@ -48,6 +48,9 @@ class PrometheusDriver(DriverBase, Collector):
         self.prom_exporter_host = args.prom_exporter_host
         self.prom_exporter_port = args.prom_exporter_port
         self.omit_zero_samples = args.omit_zero_samples
+        # Prometheus labels carry no PID, so PID is always squashed here.
+        prom_squash = set(getattr(self.common_args, "squash_fields", None) or ()) | {"PID"}
+        self.group_fields = resolve_group_fields(squash_fields=prom_squash)
         self.latest_sample = None
 
         prom.REGISTRY.unregister(prom.PROCESS_COLLECTOR)
@@ -73,8 +76,7 @@ class PrometheusDriver(DriverBase, Collector):
             # Concatenate all samples in the batch
             combined = pd.concat(samples, ignore_index=True)
 
-            # Aggregate by MOUNT, COMM, TAGS (sum stats, group by labels)
-            self.latest_sample = group_stats(combined, ["MOUNT", "COMM", "TAGS"])
+            self.latest_sample = group_stats(combined, self.group_fields)
 
     def collect(self):
         with self.lock:
